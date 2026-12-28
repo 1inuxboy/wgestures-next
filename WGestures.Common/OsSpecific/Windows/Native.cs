@@ -294,22 +294,29 @@ namespace WGestures.Common.OsSpecific.Windows
 
         public static string GetProcessFile(uint proc)
         {
-            const int pathLength = 256;
-            var procFullName = new StringBuilder(pathLength);
+            if (proc == 0) return null;
 
-            var hProc = OpenProcess(Native.ProcessAccessFlags.QueryInformation | ProcessAccessFlags.VMRead, false, proc);
-           // QueryFullProcessImageNameW(hProc, 0, procFullName, ref pathLength);
-            if (GetModuleFileNameEx(hProc, IntPtr.Zero, procFullName, (uint) pathLength) == 0)
+            var hProc = OpenProcess(ProcessAccessFlags.QueryLimitedInformation, false, proc);
+            if (hProc == IntPtr.Zero)
             {
-                CloseHandle(hProc);
-#if DEBUG
-                throw new Exception("GetModuleFileNameEx Failed:"+GetLastError());
-#endif
                 return null;
             }
-            CloseHandle(hProc);
-            
-            return procFullName.ToString();
+
+            try
+            {
+                uint pathLength = 1024;
+                var procFullName = new StringBuilder((int)pathLength);
+                if (!QueryFullProcessImageNameW(hProc, 0, procFullName, ref pathLength))
+                {
+                    return null;
+                }
+
+                return procFullName.ToString(0, (int)pathLength);
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
         }
 
         //[DllImport("psapi.dll")]
@@ -910,10 +917,10 @@ namespace WGestures.Common.OsSpecific.Windows
         [DllImport("kernel32.dll")]
         public static extern void OutputDebugString(string lpOutputString);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags,
-                                                      [Out, MarshalAs(UnmanagedType.LPTStr)] StringBuilder lpExeName,
-                                                      ref int lpdwSize);
+                                                      [Out] StringBuilder lpExeName,
+                                                      ref uint lpdwSize);
 
         [DllImport("kernel32.dll")]
         public static extern IntPtr OpenProcess(ProcessAccessFlags dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
@@ -942,6 +949,7 @@ namespace WGestures.Common.OsSpecific.Windows
             DupHandle = 0x00000040,
             SetInformation = 0x00000200,
             QueryInformation = 0x00000400,
+            QueryLimitedInformation = 0x00001000,
             Synchronize = 0x00100000
         }
 

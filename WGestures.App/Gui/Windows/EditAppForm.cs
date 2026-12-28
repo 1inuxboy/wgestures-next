@@ -4,7 +4,6 @@ using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
-using Shell32;
 using WGestures.Common.OsSpecific.Windows;
 using WGestures.Core;
 using WGestures.Core.Persistence;
@@ -16,6 +15,7 @@ namespace WGestures.App.Gui.Windows
     {
         public string AppName { get; private set; }
         public string AppPath { get; private set; }
+        public bool MatchByProcessName { get; private set; }
 
         private bool _isEditingMode;
         private IGestureIntentStore _intentStore;
@@ -31,8 +31,7 @@ namespace WGestures.App.Gui.Windows
         {
             InitializeComponent();
             _intentStore = intentStore;
-            //todo:暂时找不到解决uiAccess拖拽的办法
-            //HackDragDrop();
+            panelFileDrop.AllowDrop = true;
         }
 
         public EditAppForm(ExeApp editingApp, IGestureIntentStore intentStore)
@@ -45,6 +44,7 @@ namespace WGestures.App.Gui.Windows
             Text = "修改 \"" + editingApp.Name + "\"";
             AppName = txtSelectedAppNae.Text = editingApp.Name;
             AppPath = lnkSelectedAppPath.Text = editingApp.ExecutablePath;
+            MatchByProcessName = chkMatchByProcessName.Checked = editingApp.MatchByProcessName;
 
             groupSelectedApp.Visible = true;
             btnOk.Enabled = true;
@@ -220,51 +220,57 @@ namespace WGestures.App.Gui.Windows
         #region util
         private static string GetLnkTarget(string lnkPath)
         {
-            Shell shl = null;
-            Folder dir = null;
-            FolderItem itm = null;
-            ShellLinkObject lnk = null;
+            object shlObj = null;
+            object dirObj = null;
+            object itmObj = null;
+            object lnkObj = null;
 
             try
             {
-                shl = new Shell32.Shell(); // Move this to class scope
+                var shellType = Type.GetTypeFromProgID("Shell.Application");
+                if (shellType == null) return null;
+
+                shlObj = Activator.CreateInstance(shellType);
+                dynamic shl = shlObj;
                 lnkPath = System.IO.Path.GetFullPath(lnkPath);
-                dir = shl.NameSpace(System.IO.Path.GetDirectoryName(lnkPath));
-                itm = dir.Items().Item(System.IO.Path.GetFileName(lnkPath));
+                dirObj = shl.NameSpace(System.IO.Path.GetDirectoryName(lnkPath));
+                if (dirObj == null) return null;
 
+                dynamic dir = dirObj;
+                itmObj = dir.Items().Item(System.IO.Path.GetFileName(lnkPath));
+                if (itmObj == null) return null;
 
-                lnk = (Shell32.ShellLinkObject)itm.GetLink;
+                dynamic itm = itmObj;
+                lnkObj = itm.GetLink;
+                if (lnkObj == null) return null;
 
-                Console.WriteLine(lnk.Target.Type);
-                if (lnk.Target.Type.Equals("System Folder"))
+                dynamic lnk = lnkObj;
+                string targetType = lnk.Target.Type;
+                Console.WriteLine(targetType);
+                if (string.Equals(targetType, "System Folder", StringComparison.OrdinalIgnoreCase))
                 {
                     Console.WriteLine("explore.exe");
                     return Environment.GetEnvironmentVariable("windir") + @"\explorer.exe";
-
                 }
 
                 try
                 {
-                    var p = lnk.Target.Path;
+                    string p = lnk.Target.Path;
                     Console.WriteLine(p);
-
                     return p;
                 }
                 catch (COMException)
                 {
                     return null;
                 }
-
             }
             finally
             {
-                if (shl != null) Marshal.ReleaseComObject(shl);
-                if (dir != null) Marshal.ReleaseComObject(dir);
-                if (itm != null) Marshal.ReleaseComObject(itm);
-                if (lnk != null) Marshal.ReleaseComObject(lnk);
+                if (lnkObj != null && Marshal.IsComObject(lnkObj)) Marshal.ReleaseComObject(lnkObj);
+                if (itmObj != null && Marshal.IsComObject(itmObj)) Marshal.ReleaseComObject(itmObj);
+                if (dirObj != null && Marshal.IsComObject(dirObj)) Marshal.ReleaseComObject(dirObj);
+                if (shlObj != null && Marshal.IsComObject(shlObj)) Marshal.ReleaseComObject(shlObj);
             }
-
-
         }
 
         private static string GetShortcutTarget(string file)
@@ -329,19 +335,24 @@ namespace WGestures.App.Gui.Windows
 
         private static string GetLnkTargetSimple(string lnkPath)
         {
-            IWshRuntimeLibrary.IWshShell wsh = null;
-            IWshRuntimeLibrary.IWshShortcut sc = null;
+            object wshObj = null;
+            object scObj = null;
 
             try
             {
-                wsh = new IWshRuntimeLibrary.WshShell();
-                sc = (IWshRuntimeLibrary.IWshShortcut)wsh.CreateShortcut(lnkPath);
-                return sc.TargetPath;
+                var wshType = Type.GetTypeFromProgID("WScript.Shell");
+                if (wshType == null) return null;
+
+                wshObj = Activator.CreateInstance(wshType);
+                dynamic wsh = wshObj;
+                scObj = wsh.CreateShortcut(lnkPath);
+                dynamic sc = scObj;
+                return (string)sc.TargetPath;
             }
             finally
             {
-                if (wsh != null) Marshal.ReleaseComObject(wsh);
-                if (sc != null) Marshal.ReleaseComObject(sc);
+                if (scObj != null && Marshal.IsComObject(scObj)) Marshal.ReleaseComObject(scObj);
+                if (wshObj != null && Marshal.IsComObject(wshObj)) Marshal.ReleaseComObject(wshObj);
             }
         }
 
@@ -370,7 +381,11 @@ namespace WGestures.App.Gui.Windows
 
             lnkSelectedAppPath.Text = path;
             toolTip1.SetToolTip(lnkSelectedAppPath, path);
-            if (!_isEditingMode) txtSelectedAppNae.Text = appName;
+            if (!_isEditingMode)
+            {
+                txtSelectedAppNae.Text = appName;
+                chkMatchByProcessName.Checked = AppPathMatcher.IsDynamicVersionedPath(path);
+            }
 
             LoadIcon(path);
             AppPath = path;
@@ -439,6 +454,7 @@ namespace WGestures.App.Gui.Windows
         private void btnOk_Click(object sender, EventArgs e)
         {
             AppName = txtSelectedAppNae.Text;
+            MatchByProcessName = chkMatchByProcessName.Checked;
             DialogResult = DialogResult.OK;
 
             Close();
@@ -462,9 +478,10 @@ namespace WGestures.App.Gui.Windows
 
         private void panelFileDrop_DragDrop(object sender, DragEventArgs e)
         {
+            if (e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
             var files = (string[])e.Data.GetData(DataFormats.FileDrop);
 
-            if (files.Length < 1) return;
+            if (files == null || files.Length < 1) return;
 
             var path = files[0];
 
@@ -489,26 +506,20 @@ namespace WGestures.App.Gui.Windows
             }
             else if (Path.GetExtension(path).Equals(".lnk", StringComparison.CurrentCultureIgnoreCase))
             {
-                string target;
-
-                //Console.WriteLine("first Try");
-                target = GetLnkTargetSimple(path);
-                /*Console.WriteLine(target);
-                if (target.Equals(""))
+                string target = GetLnkTargetSimple(path);
+                if (string.IsNullOrEmpty(target))
                 {
                     try
                     {
-                        Console.WriteLine("Second Try");
                         target = GetLnkTarget(path);
                     }
                     catch (Exception)
                     {
-                        target = "";
+                        target = string.Empty;
                     }
+                }
 
-                }*/
-
-                if (!File.Exists(target))
+                if (string.IsNullOrEmpty(target) || !File.Exists(target))
                 {
                     Console.WriteLine("target not exists");
                     return;
@@ -540,8 +551,14 @@ namespace WGestures.App.Gui.Windows
 
         private void panelFileDrop_DragEnter(object sender, DragEventArgs e)
         {
-            Console.WriteLine("WTF");
-            e.Effect = DragDropEffects.Link;
+            if (e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                e.Effect = DragDropEffects.Link;
+            }
+            else
+            {
+                e.Effect = DragDropEffects.None;
+            }
         }
 
         private void ShowErrorMsg(string msg)

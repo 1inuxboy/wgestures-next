@@ -110,6 +110,12 @@ namespace WGestures.App.Gui.Windows
         #region tab "General" event handlers
         private void btn_checkUpdateNow_Click(object sender, EventArgs e)
         {
+            if (string.IsNullOrWhiteSpace(AppSettings.CheckForUpdateUrl))
+            {
+                MessageBox.Show("当前版本已停用旧站自动更新检查。", Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
             if (_versionChecker != null && _versionChecker.IsBusy) return;
             //btn_checkUpdateNow.Enabled = false;
             btn_checkUpdateNow.Text = "";
@@ -319,7 +325,13 @@ namespace WGestures.App.Gui.Windows
                 }
                 else
                 {
-                    var app = new OrderableExeApp() { ExecutablePath = appPath, Name = frm.AppName, Order = 1}; 
+                    var app = new OrderableExeApp()
+                    {
+                        ExecutablePath = appPath,
+                        Name = frm.AppName,
+                        MatchByProcessName = frm.MatchByProcessName,
+                        Order = 1
+                    }; 
                     
                     AddAppToList(app);
                     HighlightAppInList(app);
@@ -610,7 +622,7 @@ namespace WGestures.App.Gui.Windows
             item.ImageKey = appPath;
             if (!app.IsGesturingEnabled) item.ForeColor = Color.Firebrick;
 
-            if (!File.Exists(appPath))
+            if (!app.AppExists())
             {
                 item.Text += "(不存在)";
                 item.ForeColor = Color.Gray;
@@ -638,10 +650,19 @@ namespace WGestures.App.Gui.Windows
                     if (frm.AppPath.Equals(found.ExecutablePath))
                     {
                         found.Name = frm.AppName;
+                        found.MatchByProcessName = frm.MatchByProcessName;
 
                         sel.Text = found.Name;
 
-                        if (!found.AppExists()) sel.Text += "(不存在)";
+                        if (!found.AppExists())
+                        {
+                            sel.Text += "(不存在)";
+                            sel.ForeColor = Color.Gray;
+                        }
+                        else
+                        {
+                            sel.ForeColor = found.IsGesturingEnabled ? SystemColors.WindowText : Color.Firebrick;
+                        }
 
                         //labelAppName.Text = sel.Text;
                     }
@@ -660,6 +681,7 @@ namespace WGestures.App.Gui.Windows
 
                             found.ExecutablePath = frm.AppPath;
                             found.Name = frm.AppName;
+                            found.MatchByProcessName = frm.MatchByProcessName;
 
                             Controller.IntentStore.Add(found);
 

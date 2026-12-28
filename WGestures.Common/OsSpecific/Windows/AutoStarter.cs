@@ -1,12 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
-using IWshRuntimeLibrary;
 
 namespace WGestures.Common.OsSpecific.Windows
 {
@@ -86,20 +87,36 @@ namespace WGestures.Common.OsSpecific.Windows
 
         public static void CreateShortcut(string shortcutPath, string targetFileLocation)
         {
+            object shellObj = null;
+            object shortcutObj = null;
             try
             {
-                WshShell shell = new WshShell();
-                IWshShortcut shortcut = (IWshShortcut)shell.CreateShortcut(shortcutPath);
+                var shellType = Type.GetTypeFromProgID("WScript.Shell");
+                if (shellType == null) return;
+
+                shellObj = Activator.CreateInstance(shellType);
+                dynamic shell = shellObj;
+                shortcutObj = shell.CreateShortcut(shortcutPath);
+                dynamic shortcut = shortcutObj;
 
                 shortcut.TargetPath = targetFileLocation;                 // The path of the file that will launch when the shortcut is run
+                var workingDir = Path.GetDirectoryName(targetFileLocation);
+                if (!string.IsNullOrEmpty(workingDir))
+                {
+                    shortcut.WorkingDirectory = workingDir;
+                }
                 shortcut.Save();
-            }catch(Exception e)
+            }
+            catch (Exception e)
             {
                 Debug.WriteLine(e);
                 //may be intercepted by 360 etc. ignore...
             }
-
-                                
+            finally
+            {
+                if (shortcutObj != null && Marshal.IsComObject(shortcutObj)) Marshal.ReleaseComObject(shortcutObj);
+                if (shellObj != null && Marshal.IsComObject(shellObj)) Marshal.ReleaseComObject(shellObj);
+            }
         }
     }
 }

@@ -115,12 +115,18 @@ namespace WGestures.Core
 
         public string ExecutablePath { get; set; }
 
+        /// <summary>
+        /// 是否允许按进程文件名/动态版本号路径回退匹配（默认 false，向后兼容旧版 gestures.wg2）
+        /// </summary>
+        public bool MatchByProcessName { get; set; }
+
         public override void Import(AbstractApp @from)
         {
             var asExeApp = @from as ExeApp;
             if (asExeApp != null)
             {
                 InheritGlobalGestures = asExeApp.InheritGlobalGestures;
+                MatchByProcessName = asExeApp.MatchByProcessName;
             }
 
             base.Import(@from);
@@ -129,6 +135,7 @@ namespace WGestures.Core
         public ExeApp()
         {
             InheritGlobalGestures = true;
+            MatchByProcessName = false;
         }
     }
 

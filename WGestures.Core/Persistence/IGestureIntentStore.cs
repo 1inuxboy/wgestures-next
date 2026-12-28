@@ -7,6 +7,7 @@ namespace WGestures.Core.Persistence
     {
         GlobalApp GlobalApp { get; }
         bool TryGetExeApp(string key, out ExeApp found );
+        bool TryMatchExeApp(string executablePath, out ExeApp found);
         ExeApp GetExeApp(string key);
         AbstractCommand[] HotCornerCommands { get; set; }
 

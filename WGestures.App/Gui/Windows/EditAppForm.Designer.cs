@@ -48,6 +48,7 @@ namespace WGestures.App.Gui.Windows
             this.flowLayoutPanel8 = new System.Windows.Forms.FlowLayoutPanel();
             this.label11 = new System.Windows.Forms.Label();
             this.txtSelectedAppNae = new System.Windows.Forms.TextBox();
+            this.chkMatchByProcessName = new System.Windows.Forms.CheckBox();
             this.flowAlert = new System.Windows.Forms.FlowLayoutPanel();
             this.pictureBox1 = new System.Windows.Forms.PictureBox();
             this.lb_errMsg = new System.Windows.Forms.Label();
@@ -123,6 +124,7 @@ namespace WGestures.App.Gui.Windows
             this.flowLayoutPanel6.AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink;
             this.flowLayoutPanel6.Controls.Add(this.flowLayoutPanel7);
             this.flowLayoutPanel6.Controls.Add(this.flowLayoutPanel8);
+            this.flowLayoutPanel6.Controls.Add(this.chkMatchByProcessName);
             this.flowLayoutPanel6.Controls.Add(this.flowAlert);
             this.flowLayoutPanel6.FlowDirection = System.Windows.Forms.FlowDirection.TopDown;
             this.flowLayoutPanel6.Location = new System.Drawing.Point(63, 24);
@@ -198,6 +200,17 @@ namespace WGestures.App.Gui.Windows
             this.txtSelectedAppNae.TabIndex = 2;
             this.txtSelectedAppNae.WordWrap = false;
             this.txtSelectedAppNae.TextChanged += new System.EventHandler(this.txtSelectedAppNae_TextChanged);
+            // 
+            // chkMatchByProcessName
+            // 
+            this.chkMatchByProcessName.AutoSize = true;
+            this.chkMatchByProcessName.Location = new System.Drawing.Point(6, 66);
+            this.chkMatchByProcessName.Margin = new System.Windows.Forms.Padding(6, 4, 3, 2);
+            this.chkMatchByProcessName.Name = "chkMatchByProcessName";
+            this.chkMatchByProcessName.Size = new System.Drawing.Size(210, 16);
+            this.chkMatchByProcessName.TabIndex = 10;
+            this.chkMatchByProcessName.Text = "按进程名/忽略版本号路径匹配";
+            this.chkMatchByProcessName.UseVisualStyleBackColor = true;
             // 
             // flowAlert
             // 
@@ -576,6 +589,7 @@ namespace WGestures.App.Gui.Windows
         private System.Windows.Forms.LinkLabel lnkSelectedAppPath;
         private System.Windows.Forms.Label label11;
         private System.Windows.Forms.TextBox txtSelectedAppNae;
+        private System.Windows.Forms.CheckBox chkMatchByProcessName;
         private System.Windows.Forms.PictureBox pictureSelectedAppIcon;
         private System.Windows.Forms.Button btnCancel;
         private System.Windows.Forms.Button btnOk;

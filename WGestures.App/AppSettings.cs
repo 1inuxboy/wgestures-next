@@ -33,10 +33,15 @@ namespace WGestures.App
 
         public static string UserDataDirectory
         {
-            get {
-                if (!Directory.Exists("user-data"))
-                    Directory.CreateDirectory("user-data");
-                return "user-data";
+            get
+            {
+                var baseDir = !string.IsNullOrEmpty(Application.StartupPath)
+                    ? Application.StartupPath
+                    : AppDomain.CurrentDomain.BaseDirectory;
+                var userDataDir = Path.Combine(baseDir, "user-data");
+                if (!Directory.Exists(userDataDir))
+                    Directory.CreateDirectory(userDataDir);
+                return userDataDir;
             }
         }
 
@@ -44,17 +49,23 @@ namespace WGestures.App
 
         public static string ConfigFilePath
         {
-            get { return UserDataDirectory + @"\config.plist"; }
+            get { return Path.Combine(UserDataDirectory, "config.plist"); }
         }
 
         public static string GesturesFilePath
         {
-            get { return UserDataDirectory + @"\gestures.wg2"; }
+            get { return Path.Combine(UserDataDirectory, "gestures.wg2"); }
         }
 
         public static string DefaultGesturesFilePath
         {
-            get { return Application.StartupPath + @"\defaults\gestures.wg2"; }
+            get
+            {
+                var baseDir = !string.IsNullOrEmpty(Application.StartupPath)
+                    ? Application.StartupPath
+                    : AppDomain.CurrentDomain.BaseDirectory;
+                return Path.Combine(baseDir, "defaults", "gestures.wg2");
+            }
         }
 
 

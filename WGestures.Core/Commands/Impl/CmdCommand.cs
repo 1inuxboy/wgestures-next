@@ -155,25 +155,42 @@ namespace WGestures.Core.Commands.Impl
         private static string GetExplorerCurrentPath()
         {
             string path = null;
-            
-            var shellWindows = new SHDocVw.ShellWindows();
+            object shellObj = null;
+            object shellWindowsObj = null;
 
             try
             {
+                var shellType = Type.GetTypeFromProgID("Shell.Application");
+                if (shellType == null) return null;
 
-                foreach (SHDocVw.InternetExplorer ie in shellWindows)
+                shellObj = Activator.CreateInstance(shellType);
+                dynamic shell = shellObj;
+                shellWindowsObj = shell.Windows();
+                if (shellWindowsObj == null) return null;
+
+                var activeWindow = Native.GetForegroundWindow();
+                foreach (dynamic ie in (System.Collections.IEnumerable)shellWindowsObj)
                 {
-                    var filename = Path.GetFileNameWithoutExtension(ie.FullName).ToLower();
-
-                    var activeWindow = Native.GetForegroundWindow();
-
-                    if (filename.Equals("explorer") && activeWindow == new IntPtr(ie.HWND))
+                    try
                     {
-                        var uri = ie.LocationURL;
-                        if (Uri.IsWellFormedUriString(uri, UriKind.Absolute))
+                        string fullName = ie.FullName;
+                        if (string.IsNullOrEmpty(fullName)) continue;
+
+                        var filename = Path.GetFileNameWithoutExtension(fullName).ToLower();
+                        long hwnd = ie.HWND;
+
+                        if (filename.Equals("explorer") && activeWindow == new IntPtr(hwnd))
                         {
-                            path = new Uri(uri).LocalPath;
+                            string uri = ie.LocationURL;
+                            if (!string.IsNullOrEmpty(uri) && Uri.IsWellFormedUriString(uri, UriKind.Absolute))
+                            {
+                                path = new Uri(uri).LocalPath;
+                            }
                         }
+                    }
+                    finally
+                    {
+                        if (ie != null && Marshal.IsComObject(ie)) Marshal.ReleaseComObject(ie);
                     }
                 }
 
@@ -181,9 +198,9 @@ namespace WGestures.Core.Commands.Impl
             }
             finally
             {
-                Marshal.ReleaseComObject(shellWindows);
+                if (shellWindowsObj != null && Marshal.IsComObject(shellWindowsObj)) Marshal.ReleaseComObject(shellWindowsObj);
+                if (shellObj != null && Marshal.IsComObject(shellObj)) Marshal.ReleaseComObject(shellObj);
             }
-
         }
     }
 }

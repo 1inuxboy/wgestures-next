@@ -214,7 +214,17 @@ namespace WGestures.Core.Persistence.Impl
 
         public bool TryGetExeApp(string key, out ExeApp found)
         {
-            return Apps.TryGetValue(key.ToLower(), out found);
+            if (string.IsNullOrEmpty(key))
+            {
+                found = null;
+                return false;
+            }
+            return Apps.TryGetValue(AppPathMatcher.NormalizePath(key), out found);
+        }
+
+        public bool TryMatchExeApp(string executablePath, out ExeApp found)
+        {
+            return AppPathMatcher.TryMatch(executablePath, Apps, out found);
         }
 
         public ExeApp GetExeApp(string key)

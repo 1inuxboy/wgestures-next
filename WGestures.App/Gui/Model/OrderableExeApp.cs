@@ -15,7 +15,14 @@ namespace WGestures.App.Gui.Model
 
         public bool Exists
         {
-            get { return System.IO.File.Exists(ExecutablePath); }
+            get
+            {
+                if (MatchByProcessName || AppPathMatcher.IsDynamicVersionedPath(ExecutablePath))
+                {
+                    return true;
+                }
+                return System.IO.File.Exists(ExecutablePath);
+            }
         }
 
         public OrderableExeApp()

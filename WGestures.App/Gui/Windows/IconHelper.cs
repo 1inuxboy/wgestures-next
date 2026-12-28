@@ -82,6 +82,11 @@ namespace WGestures.App.Gui.Windows
 
         public static bool AppExists(this ExeApp app)
         {
+            if (app == null) return false;
+            if (app.MatchByProcessName || AppPathMatcher.IsDynamicVersionedPath(app.ExecutablePath))
+            {
+                return true;
+            }
             return File.Exists(app.ExecutablePath);
         }
 

@@ -20,9 +20,8 @@ EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WindowsInput", "WindowsInput\WindowsInput.csproj", "{3549CD6F-80F8-450F-B99E-CF0A736B1F2A}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Other", "Other", "{FE1C7035-9E20-422A-98AA-690D40132633}"
-	ProjectSection(SolutionItems) = preProject
-		YingDevSPC.pfx = YingDevSPC.pfx
-	EndProjectSection
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WGestures.Tests", "WGestures.Tests\WGestures.Tests.csproj", "{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -94,6 +93,18 @@ Global
 		{3549CD6F-80F8-450F-B99E-CF0A736B1F2A}.Release|Mixed Platforms.ActiveCfg = Release|Any CPU
 		{3549CD6F-80F8-450F-B99E-CF0A736B1F2A}.Release|Mixed Platforms.Build.0 = Release|Any CPU
 		{3549CD6F-80F8-450F-B99E-CF0A736B1F2A}.Release|x86.ActiveCfg = Release|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Debug|Mixed Platforms.ActiveCfg = Debug|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Debug|Mixed Platforms.Build.0 = Debug|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Debug|x86.Build.0 = Debug|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Release|Mixed Platforms.ActiveCfg = Release|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Release|Mixed Platforms.Build.0 = Release|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Release|x86.ActiveCfg = Release|Any CPU
+		{9CA99BF7-29AA-4F19-BAF5-4CB281BB3503}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

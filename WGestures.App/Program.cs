@@ -194,14 +194,13 @@ namespace WGestures.App
 
                 //强制值
                 config.Set(ConfigKeys.IsFirstRun, false);
-                config.Set(ConfigKeys.AutoCheckForUpdate, true);
+                config.Set(ConfigKeys.AutoCheckForUpdate, false);
                 config.Set(ConfigKeys.AutoStart, true);
                 config.Set(ConfigKeys.PathTrackerTriggerButton, (int)(GestureTriggerButton.Right | GestureTriggerButton.Middle | GestureTriggerButton.X));
                 
                 config.Save();
             
                 ShowQuickStartGuide(isFirstRun: true);
-                Warning360Safe();
             }
         }
 
@@ -261,7 +260,7 @@ namespace WGestures.App
                 Debug.WriteLine("加载配置文件出错："+e);
 
                 File.Delete(AppSettings.GesturesFilePath);
-                File.Copy(string.Format("{0}/defaults/gestures.wg", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.GesturesFilePath);
+                File.Copy(string.Format("{0}/defaults/gestures.wg2", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.GesturesFilePath);
 
                 intentStore = new JsonGestureIntentStore(AppSettings.GesturesFilePath, AppSettings.GesturesFileVersion);
             }
@@ -421,8 +420,9 @@ namespace WGestures.App
                     //trayIcon.ShowBalloonTip(10* 1000, "WGestures图标将隐藏", "按 Shift+左键+中键 恢复\n再次运行WGestures可打开设置界面", ToolTipIcon.Info);
                 }
             }
-            //是否检查更新
-            if (!config.Get<bool?>(ConfigKeys.AutoCheckForUpdate).HasValue || config.Get<bool>(ConfigKeys.AutoCheckForUpdate))
+            //默认禁用向旧站 yingdev.com 的自动更新检查
+            if (!string.IsNullOrWhiteSpace(AppSettings.CheckForUpdateUrl) &&
+                config.Get<bool?>(ConfigKeys.AutoCheckForUpdate) == true)
             {
                 var checkForUpdateTimer = new Timer { Interval = Constants.AutoCheckForUpdateInterval };
 
@@ -470,6 +470,7 @@ namespace WGestures.App
         //仅在启动一段时间后检查一次更新，
         static void ScheduledUpdateCheck(object sender, NotifyIcon tray)
         {
+            if (string.IsNullOrWhiteSpace(AppSettings.CheckForUpdateUrl)) return;
             if (!config.Get<bool>(ConfigKeys.AutoCheckForUpdate)) return;
             
             var checker = new VersionChecker(AppSettings.CheckForUpdateUrl);
