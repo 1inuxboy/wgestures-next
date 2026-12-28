@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -18,5 +19,6 @@
     <ProjectReference Include="..\WGestures.App\WGestures.App.csproj" />
     <ProjectReference Include="..\WGestures.Common\WGestures.Common.csproj" />
     <ProjectReference Include="..\WGestures.Core\WGestures.Core.csproj" />
+    <ProjectReference Include="..\WGestures.View\WGestures.View.csproj" />
   </ItemGroup>
 </Project>

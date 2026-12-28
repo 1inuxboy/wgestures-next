@@ -39,6 +39,8 @@ namespace WGestures.App
 
         static NotifyIcon trayIcon;
         static GlobalHotKeyManager hotkeyMgr;
+        static TimedPauseController timedPauseController;
+        static SynchronizationContext uiSyncContext;
         
         //for adding hotkey
         static MenuItem menuItem_pause;
@@ -391,6 +393,23 @@ namespace WGestures.App
 
         static void ShowTrayIcon()
         {
+            uiSyncContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            timedPauseController = new TimedPauseController(
+                () => gestureParser.Pause(),
+                () =>
+                {
+                    if (gestureParser != null && gestureParser.IsPaused)
+                    {
+                        gestureParser.Resume();
+                        if (trayIcon != null && trayIcon.Visible)
+                        {
+                            trayIcon.ShowBalloonTip(3000, Application.ProductName, "临时暂停已到期，手势已自动恢复", ToolTipIcon.Info);
+                        }
+                    }
+                },
+                uiSyncContext);
+            componentsToDispose.Add(timedPauseController);
+
             trayIcon = CreateNotifyIcon();
             EventHandler handleBalloon = (sender, args) =>
             {
@@ -612,10 +631,23 @@ namespace WGestures.App
             return "";
         }
 
+        static void PauseTemporarily(TimeSpan duration)
+        {
+            if (timedPauseController == null) return;
+            timedPauseController.PauseFor(duration);
+            UpdateTray();
+            if (trayIcon != null && trayIcon.Visible)
+            {
+                trayIcon.ShowBalloonTip(3000, Application.ProductName,
+                    string.Format("已临时暂停 {0} 分钟，到期后自动恢复", (int)duration.TotalMinutes),
+                    ToolTipIcon.Info);
+            }
+        }
+
         static NotifyIcon CreateNotifyIcon()
         {
             var notifyIcon = new NotifyIcon();
-            notifyIcon.Text = Application.ProductName +" "+ Application.ProductVersion + " by YingDev.com";
+            notifyIcon.Text = Application.ProductName + " " + Application.ProductVersion;
 
             var contextMenu1 = new ContextMenu();
 
@@ -624,6 +656,14 @@ namespace WGestures.App
 
             menuItem_pause = new MenuItem() { Text = "暂停" };
             menuItem_pause.Click += menuItem_pause_Click;
+
+            var menuItem_pause5m = new MenuItem("5 分钟");
+            menuItem_pause5m.Click += (sender, args) => PauseTemporarily(TimeSpan.FromMinutes(5));
+            var menuItem_pause15m = new MenuItem("15 分钟");
+            menuItem_pause15m.Click += (sender, args) => PauseTemporarily(TimeSpan.FromMinutes(15));
+            var menuItem_pause30m = new MenuItem("30 分钟");
+            menuItem_pause30m.Click += (sender, args) => PauseTemporarily(TimeSpan.FromMinutes(30));
+            var menuItem_tempPause = new MenuItem("临时暂停", new[] { menuItem_pause5m, menuItem_pause15m, menuItem_pause30m });
 
             var menuItem_restart = new MenuItem() { Text = "重新启动" };
             menuItem_restart.Click += menuItem_restart_Click;
@@ -642,6 +682,7 @@ namespace WGestures.App
 
             contextMenu1.MenuItems.AddRange(new[] { /*menuItem_toggleTray, */
                 menuItem_pause,
+                menuItem_tempPause,
                 new MenuItem("-"),
                 menuItem_restart,
                 new MenuItem("-"),
@@ -664,7 +705,19 @@ namespace WGestures.App
 
         private static void GestureParser_StateChanged(GestureParser.State s)
         {
-            UpdateTray();
+            if (s != GestureParser.State.PAUSED && timedPauseController != null)
+            {
+                timedPauseController.CancelPendingResume();
+            }
+
+            if (uiSyncContext != null && SynchronizationContext.Current != uiSyncContext)
+            {
+                uiSyncContext.Post(_ => UpdateTray(), null);
+            }
+            else
+            {
+                UpdateTray();
+            }
         }
 
         private static void UpdateTray()
@@ -675,12 +728,24 @@ namespace WGestures.App
             hotKeyStr = string.IsNullOrEmpty(hotKeyStr) ? "" : string.Format("({0})", hotKeyStr);
             if (gestureParser.IsPaused)
             {
-                menuItem_pause.Text = "继续 " + hotKeyStr;
+                var resumeAt = timedPauseController != null ? timedPauseController.ResumeAtUtc : null;
+                if (resumeAt.HasValue)
+                {
+                    var localTime = resumeAt.Value.ToLocalTime().ToString("HH:mm");
+                    menuItem_pause.Text = string.Format("继续 (至 {0}) {1}", localTime, hotKeyStr).TrimEnd();
+                    trayIcon.Text = string.Format("{0} (已暂停至 {1})", Application.ProductName, localTime);
+                }
+                else
+                {
+                    menuItem_pause.Text = ("继续 " + hotKeyStr).TrimEnd();
+                    trayIcon.Text = Application.ProductName + " " + Application.ProductVersion + " (已暂停)";
+                }
                 trayIcon.Icon = Resources.trayIcon_bw;
             }
             else
             {
-                menuItem_pause.Text = "暂停 " + hotKeyStr;
+                menuItem_pause.Text = ("暂停 " + hotKeyStr).TrimEnd();
+                trayIcon.Text = Application.ProductName + " " + Application.ProductVersion;
                 trayIcon.Icon = Resources.trayIcon;
             }
         }

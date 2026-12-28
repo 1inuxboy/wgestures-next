@@ -888,7 +888,8 @@ namespace WGestures.Core.Impl.Windows
         {
             //hack: dunno how
             var dpiFactor = Native.GetScreenDpi() / 96.0f;
-            EffectiveMove = (int)(Common.OsSpecific.Windows.Screen.ScreenBoundsFromPoint(_curPos).Value.Width * 0.025f);
+            var screenBounds = Common.OsSpecific.Windows.Screen.GetBoundsOrFallback(_curPos);
+            EffectiveMove = Math.Max(1, (int)(screenBounds.Width * 0.025f));
             //StepSize = 1;// (int)(EffectiveMove / 4.0f);
 
             _lastPoint = _curPos;
@@ -1122,37 +1123,51 @@ namespace WGestures.Core.Impl.Windows
             var deskWindow = User32.GetDesktopWindow();
             var shellWindow = User32.GetShellWindow();
 
-
-            if (fgWindow == IntPtr.Zero || // !IsTopMostWindow(fgWindow) ||
+            if (fgWindow == IntPtr.Zero ||
                 fgWindow == deskWindow ||
                 fgWindow == shellWindow) return false;
 
-
-            GDI32.RECT fgRect, screenRect;
-            User32.GetWindowRect(deskWindow, out screenRect);
-            User32.GetWindowRect(fgWindow, out fgRect);
-
-            if (fgRect == screenRect)
+            GDI32.RECT fgRect;
+            if (!User32.GetWindowRect(fgWindow, out fgRect))
             {
-                var className = new StringBuilder(64);
-                User32.GetClassName(fgWindow, className, className.Capacity);
+                return false;
+            }
 
-                var classNameStr = className.ToString();
-                if (classNameStr == "WorkerW" || //桌面窗口
-                    classNameStr == "CanvasWindow" ||
-                    classNameStr == "ImmersiveLauncher" || //win8 开始屏幕
-                    classNameStr == "Windows.UI.Core.CoreWindow") //win8 metro
-                {
-                    return false;
-                }
+            var monitorBounds = System.Windows.Forms.Screen.FromHandle(fgWindow).Bounds;
+            var windowRect = Rectangle.FromLTRB(fgRect.Left, fgRect.Top, fgRect.Right, fgRect.Bottom);
 
+            var className = new StringBuilder(64);
+            User32.GetClassName(fgWindow, className, className.Capacity);
+
+            if (IsWindowRectFullScreen(windowRect, monitorBounds, className.ToString()))
+            {
                 Debug.WriteLine(string.Format("Window[{0:x}] IsInFullScreenMode:", fgWindow.ToInt64()));
                 return true;
-
             }
 
             return false;
+        }
 
+        public static bool IsWindowRectFullScreen(Rectangle windowRect, Rectangle monitorBounds, string className)
+        {
+            if (windowRect.IsEmpty || monitorBounds.IsEmpty)
+            {
+                return false;
+            }
+
+            if (className == "WorkerW" || //桌面窗口
+                className == "Progman" ||
+                className == "CanvasWindow" ||
+                className == "ImmersiveLauncher" || //win8 开始屏幕
+                className == "Windows.UI.Core.CoreWindow") //win8 metro
+            {
+                return false;
+            }
+
+            return windowRect.Left <= monitorBounds.Left &&
+                   windowRect.Top <= monitorBounds.Top &&
+                   windowRect.Right >= monitorBounds.Right &&
+                   windowRect.Bottom >= monitorBounds.Bottom;
         }
         
         private Point GetBoundsCornerPoint(Rectangle bounds, ScreenCorner corner)

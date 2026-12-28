@@ -1,7 +1,11 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Linq;
 using System.Windows.Forms;
 using WGestures.Core;
+using WGestures.Core.Persistence;
 
 namespace WGestures.App.Gui.Windows
 {
@@ -29,6 +33,7 @@ namespace WGestures.App.Gui.Windows
                 Text = "编辑手势";
                 lb_mnemonic.Text = _intent.Gesture.ToString();
                 tb_gestureName.Text = _intent.Name;
+                UpdateGestureAlert(_intent.Gesture);
             }
             BeginCapture();
 
@@ -57,20 +62,7 @@ namespace WGestures.App.Gui.Windows
             var formerMnemonic = lb_mnemonic.Text;
 
             CapturedGesture = gesture;
-            //if (_intent != null)
-            {
-                var found = _app.Find(gesture);
-
-                if (found != null && (found != _intent))
-                {
-                    lb_errMsg.Text = "相同手势(" + found.Name + ")已存在，点击‘保存’会将其替代";
-                    flowAlert.Visible = true;
-                }
-                else
-                {
-                    flowAlert.Visible = false;
-                }
-            }
+            UpdateGestureAlert(gesture);
                             
             lb_mnemonic.Text = gesture.ToString();
 
@@ -87,6 +79,76 @@ namespace WGestures.App.Gui.Windows
 
             btnOk.Enabled = true;
             
+        }
+
+        private void UpdateGestureAlert(Gesture gesture)
+        {
+            var store = _gestureParser != null && _gestureParser.IntentFinder != null
+                ? _gestureParser.IntentFinder.IntentStore
+                : null;
+
+            bool isDirectConflict;
+            var message = BuildGestureConflictOrOverrideHint(store, _app, gesture, _intent, out isDirectConflict);
+            if (!string.IsNullOrEmpty(message))
+            {
+                lb_errMsg.Text = message;
+                lb_errMsg.ForeColor = isDirectConflict ? Color.Red : Color.DarkOrange;
+                flowAlert.Visible = true;
+            }
+            else
+            {
+                flowAlert.Visible = false;
+            }
+        }
+
+        internal static string BuildGestureConflictOrOverrideHint(
+            IGestureIntentStore store,
+            AbstractApp currentApp,
+            Gesture gesture,
+            GestureIntent editingIntent,
+            out bool isDirectConflict)
+        {
+            isDirectConflict = false;
+            if (currentApp == null || gesture == null) return null;
+
+            var found = currentApp.Find(gesture);
+            if (found != null && found != editingIntent)
+            {
+                isDirectConflict = true;
+                return "相同手势(" + found.Name + ")已存在，点击‘保存’会将其替代";
+            }
+
+            if (store == null) return null;
+
+            var exeApp = currentApp as ExeApp;
+            if (exeApp != null && exeApp.InheritGlobalGestures && store.GlobalApp != null)
+            {
+                var globalIntent = store.GlobalApp.Find(gesture);
+                if (globalIntent != null)
+                {
+                    return "提示：该手势将覆盖全局手势 \"" + globalIntent.Name + "\"";
+                }
+            }
+            else if (currentApp is GlobalApp)
+            {
+                var overriddenApps = new List<string>();
+                foreach (var app in store)
+                {
+                    if (app != null && app.Find(gesture) != null)
+                    {
+                        overriddenApps.Add(string.IsNullOrWhiteSpace(app.Name) ? app.ExecutablePath : app.Name);
+                    }
+                }
+
+                if (overriddenApps.Count > 0)
+                {
+                    var preview = string.Join("、", overriddenApps.Take(3));
+                    var suffix = overriddenApps.Count > 3 ? " 等" : string.Empty;
+                    return string.Format("提示：已有 {0} 个应用单独覆盖此手势（{1}{2}）", overriddenApps.Count, preview, suffix);
+                }
+            }
+
+            return null;
         }
 
         private void BeginCapture()

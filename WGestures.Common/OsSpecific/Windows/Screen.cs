@@ -258,7 +258,7 @@ namespace WGestures.Common.OsSpecific.Windows
                         var info = new User32.MonitorInfoEx();
                         info.Init();
                         User32.GetMonitorInfo(hmonitor, ref info);
-                        workingArea = new Rectangle(info.WorkArea.Left, info.WorkArea.Top, info.WorkArea.Right, info.WorkArea.Bottom);
+                        workingArea = Rectangle.FromLTRB(info.WorkArea.Left, info.WorkArea.Top, info.WorkArea.Right, info.WorkArea.Bottom);
                     }
                 }
                 
@@ -342,12 +342,63 @@ namespace WGestures.Common.OsSpecific.Windows
             }
 
             return null;
-            /*var pt = new User32.POINT() { X = point.X, Y = point.Y };
+        }
 
-            var info = new User32.MonitorInfoEx();//new User32.MONITORINFOEX();
-            info.Init();
-            User32.GetMonitorInfo(User32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST),ref info);
-            return Rectangle.FromLTRB(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);*/
+        public static Rectangle GetBoundsOrFallback(Point point)
+        {
+            var cached = ScreenBoundsFromPoint(point);
+            if (cached.HasValue && !cached.Value.IsEmpty)
+            {
+                return cached.Value;
+            }
+
+            var nearest = Screen.FromPoint(point).Bounds;
+            if (!nearest.IsEmpty)
+            {
+                return nearest;
+            }
+
+            return System.Windows.Forms.Screen.FromPoint(point).Bounds;
+        }
+
+        public static Rectangle GetWorkingAreaOrFallback(Point point)
+        {
+            var area = System.Windows.Forms.Screen.FromPoint(point).WorkingArea;
+            if (!area.IsEmpty)
+            {
+                return area;
+            }
+
+            var fallback = Screen.FromPoint(point).WorkingArea;
+            return !fallback.IsEmpty ? fallback : GetBoundsOrFallback(point);
+        }
+
+        public static Rectangle ResolveScreenBounds(
+            Point point,
+            System.Collections.Generic.IEnumerable<Rectangle> knownScreens,
+            Func<Point, Rectangle> nearestFallback)
+        {
+            if (knownScreens != null)
+            {
+                foreach (var rect in knownScreens)
+                {
+                    if (!rect.IsEmpty && rect.Contains(point))
+                    {
+                        return rect;
+                    }
+                }
+            }
+
+            if (nearestFallback != null)
+            {
+                var fallback = nearestFallback(point);
+                if (!fallback.IsEmpty)
+                {
+                    return fallback;
+                }
+            }
+
+            return System.Windows.Forms.Screen.FromPoint(point).Bounds;
         }
 
  

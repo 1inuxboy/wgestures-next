@@ -90,6 +90,9 @@ namespace WGestures.View.Impl.Windows
         readonly GestureParser _gestureParser;
 
         Rectangle _screenBounds = Native.GetScreenBounds();
+        Rectangle _screenWorkingArea = System.Windows.Forms.Screen.PrimaryScreen != null
+            ? System.Windows.Forms.Screen.PrimaryScreen.WorkingArea
+            : Native.GetScreenBounds();
         float _dpiFactor = Native.GetScreenDpi() / 96.0f;
 
         CanvasWindow _canvasWindow;
@@ -197,7 +200,8 @@ namespace WGestures.View.Impl.Windows
             
             Debug.WriteLine("WhenPathStart");
 
-            _screenBounds = Screen.ScreenBoundsFromPoint(args.Location).Value;//Screen.FromPoint(args.Location);
+            _screenBounds = Screen.GetBoundsOrFallback(args.Location);
+            _screenWorkingArea = Screen.GetWorkingAreaOrFallback(args.Location);
            
             _prevPoint = args.Location;//ToUpLeftCoord(args.Location);
             _pointCount = 1;
@@ -627,18 +631,50 @@ namespace WGestures.View.Impl.Windows
             _lastLabelRect = _labelRect;
 
             _labelPath.Reset();
-            Rectangle workingArea = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
-            var taskBarHeight = (_screenBounds.Width - workingArea.Width) + (_screenBounds.Height - workingArea.Height);
-            var msgPos = new PointF(_screenBounds.Width / 2, workingArea.Height - 3 * taskBarHeight / 2);
-            
-            _labelPath.AddString(_labelText, _labelFont.FontFamily, 0, _labelFont.Size * _dpiFactor, msgPos, StringFormat.GenericDefault);
-            _labelRect = _labelPath.GetBounds();
-            msgPos.X -= _labelRect.Width / 2;
+            _labelPath.AddString(_labelText, _labelFont.FontFamily, 0, _labelFont.Size * _dpiFactor, PointF.Empty, StringFormat.GenericDefault);
+            var measuredRect = _labelPath.GetBounds();
+            var msgPos = CalculateLabelPosition(_screenBounds, _screenWorkingArea, measuredRect.Size, _dpiFactor);
 
             _labelPath.Reset();
             _labelPath.AddString(_labelText, _labelFont.FontFamily, 0, _labelFont.Size * _dpiFactor, msgPos, StringFormat.GenericDefault);
 
             _labelRect = RectangleF.Inflate(_labelPath.GetBounds(), 25 * _dpiFactor, 15 * _dpiFactor);
+        }
+
+        public static PointF CalculateLabelPosition(Rectangle screenBounds, Rectangle workingArea, SizeF labelSize, float dpiFactor)
+        {
+            if (dpiFactor <= 0f) dpiFactor = 1f;
+
+            Rectangle localWorkArea;
+            if (!workingArea.IsEmpty && screenBounds.IntersectsWith(workingArea))
+            {
+                var intersected = Rectangle.Intersect(screenBounds, workingArea);
+                localWorkArea = new Rectangle(
+                    intersected.X - screenBounds.X,
+                    intersected.Y - screenBounds.Y,
+                    intersected.Width,
+                    intersected.Height);
+            }
+            else
+            {
+                localWorkArea = new Rectangle(0, 0, screenBounds.Width, screenBounds.Height);
+            }
+
+            var x = localWorkArea.Left + (localWorkArea.Width - labelSize.Width) / 2f;
+            var minX = (float)localWorkArea.Left;
+            var maxX = Math.Max(minX, localWorkArea.Right - labelSize.Width);
+            if (x < minX) x = minX;
+            if (x > maxX) x = maxX;
+
+            var bottomTaskbar = Math.Max(0, screenBounds.Bottom - workingArea.Bottom);
+            var bottomMargin = Math.Max(48f * dpiFactor, bottomTaskbar * 1.5f);
+            var y = localWorkArea.Bottom - labelSize.Height - bottomMargin;
+            var minY = (float)localWorkArea.Top;
+            var maxY = Math.Max(minY, localWorkArea.Bottom - labelSize.Height);
+            if (y < minY) y = minY;
+            if (y > maxY) y = maxY;
+
+            return new PointF(x, y);
         }
 
         private void RegisterEventHandlers()
