@@ -18,10 +18,21 @@ namespace WGestures.Core
             @"(?<=\\)app-\d+(?:\.\d+)*(?:-[^\\]+)?(?=\\|$)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex MultipleBackslashesRegex = new Regex(
+            @"\\{2,}",
+            RegexOptions.Compiled);
+
         public static string NormalizePath(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return string.Empty;
-            return path.Trim().Replace('/', '\\').ToLowerInvariant();
+            var normalized = path.Trim().Replace('/', '\\').ToLowerInvariant();
+            var isUnc = normalized.StartsWith(@"\\", StringComparison.Ordinal);
+            normalized = MultipleBackslashesRegex.Replace(normalized, @"\");
+            if (isUnc)
+            {
+                normalized = @"\" + normalized;
+            }
+            return normalized;
         }
 
         public static string NormalizeDynamicPath(string path)
@@ -66,10 +77,20 @@ namespace WGestures.Core
 
             var exactKey = NormalizePath(executablePath);
 
-            // 1. 精确完整路径优先匹配
+            // 1. 精确完整路径优先匹配（先直接查字典，再兼容旧配置中含重复反斜杠的键）
             if (apps.TryGetValue(exactKey, out found))
             {
                 return true;
+            }
+
+            foreach (var app in apps.Values)
+            {
+                if (app == null || string.IsNullOrWhiteSpace(app.ExecutablePath)) continue;
+                if (string.Equals(NormalizePath(app.ExecutablePath), exactKey, StringComparison.Ordinal))
+                {
+                    found = app;
+                    return true;
+                }
             }
 
             // 2. 自动归一化版本路径段匹配（WindowsApps\<Pkg>_* 或 app-*）

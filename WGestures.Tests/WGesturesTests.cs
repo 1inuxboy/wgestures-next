@@ -215,6 +215,26 @@ namespace WGestures.Tests
         }
 
         [Fact]
+        public void LegacyDuplicateBackslashPath_MatchesCleanWindowsProcessPath()
+        {
+            var orca = new ExeApp
+            {
+                Name = "Orca",
+                ExecutablePath = @"c:\\users\\administrator\\appdata\local\programs\orca\orca.exe",
+                MatchByProcessName = false
+            };
+            var apps = new Dictionary<string, ExeApp>
+            {
+                [orca.ExecutablePath] = orca
+            };
+
+            Assert.True(AppPathMatcher.TryMatch(
+                @"C:\Users\Administrator\AppData\Local\Programs\orca\orca.exe",
+                apps, out var found));
+            Assert.Same(orca, found);
+        }
+
+        [Fact]
         public void ProcessNameFallback_MatchesWhenEnabled_AndExactStillWins()
         {
             var fallbackApp = new ExeApp
