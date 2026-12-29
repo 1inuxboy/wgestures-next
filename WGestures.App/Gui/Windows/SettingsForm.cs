@@ -298,6 +298,52 @@ namespace WGestures.App.Gui.Windows
             }
         }
 
+        private void RefreshAllControlsAfterRestore()
+        {
+            string selectedExePath = null;
+            var selectedIsGlobal = false;
+            if (listApps.SelectedItems.Count > 0)
+            {
+                var selectedTag = listApps.SelectedItems[0].Tag;
+                if (selectedTag is GlobalApp)
+                {
+                    selectedIsGlobal = true;
+                }
+                else if (selectedTag is ExeApp exe)
+                {
+                    selectedExePath = exe.ExecutablePath;
+                }
+            }
+
+            if (listApps.Items.Count > 0)
+            {
+                LoadApps();
+
+                if (!selectedIsGlobal && !string.IsNullOrEmpty(selectedExePath))
+                {
+                    foreach (ListViewItem item in listApps.Items)
+                    {
+                        if (item.Tag is ExeApp liveExe &&
+                            string.Equals(liveExe.ExecutablePath, selectedExePath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            listApps.SelectedItems.Clear();
+                            item.Selected = true;
+                            item.EnsureVisible();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            LoadHotCornerCommands();
+            SyncTriggerButtonCheckboxes();
+            settingsFormControllerBindingSource.ResetBindings(false);
+            foreach (Binding binding in lb_pause_shortcut.DataBindings)
+            {
+                binding.ReadValue();
+            }
+        }
+
         private void btn_restoreZipBackup_Click(object sender, EventArgs e)
         {
             using (var openDialog = new OpenFileDialog())
@@ -325,6 +371,9 @@ namespace WGestures.App.Gui.Windows
                         AppSettings.ConfigFileVersion,
                         AppSettings.GesturesFileVersion);
 
+                    // 仅同步内存中的列表顺序（不写盘），以便备份快照完整保留当前内存状态
+                    ApplyListAppsOrder();
+
                     ZipRestoreResult restoreResult;
                     SuspendDrawingControl.SuspendDrawing(this);
                     try
@@ -332,14 +381,7 @@ namespace WGestures.App.Gui.Windows
                         restoreResult = Controller.RestoreFromZipBackup(openDialog.FileName);
                         try
                         {
-                            if (listApps.Items.Count > 0) LoadApps();
-                            LoadHotCornerCommands();
-                            SyncTriggerButtonCheckboxes();
-                            settingsFormControllerBindingSource.ResetBindings(false);
-                            foreach (Binding binding in lb_pause_shortcut.DataBindings)
-                            {
-                                binding.ReadValue();
-                            }
+                            RefreshAllControlsAfterRestore();
                         }
                         catch (Exception refreshEx)
                         {
@@ -378,6 +420,26 @@ namespace WGestures.App.Gui.Windows
                 }
                 catch (ZipRestoreException zex)
                 {
+                    if (zex.RollbackAttempted)
+                    {
+                        try
+                        {
+                            SuspendDrawingControl.SuspendDrawing(this);
+                            try
+                            {
+                                RefreshAllControlsAfterRestore();
+                            }
+                            finally
+                            {
+                                SuspendDrawingControl.ResumeDrawing(this);
+                            }
+                        }
+                        catch
+                        {
+                            // Best-effort UI rebind after rollback
+                        }
+                    }
+
                     MessageBox.Show(
                         zex.FormatUserMessage(),
                         "从备份恢复失败",

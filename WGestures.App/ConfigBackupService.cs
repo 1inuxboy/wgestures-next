@@ -582,6 +582,41 @@ namespace WGestures.App
             }
         }
 
+        internal static void WriteInMemorySnapshotToBackup(
+            string backupPath,
+            Dictionary<string, object> configEntries,
+            JsonGestureIntentStore intentSnapshot)
+        {
+            if (string.IsNullOrWhiteSpace(backupPath)) return;
+
+            EnsureParentDirectory(backupPath);
+            var tempPath = backupPath + ".mem.tmp." + Guid.NewGuid().ToString("N");
+            try
+            {
+                if (configEntries != null)
+                {
+                    var tempCfg = new PlistConfig { PlistPath = tempPath };
+                    tempCfg.RestoreEntries(configEntries);
+                    tempCfg.Save();
+                }
+                else if (intentSnapshot != null)
+                {
+                    intentSnapshot.SaveTo(tempPath);
+                }
+                else
+                {
+                    return;
+                }
+
+                AtomicReplaceOrMove(tempPath, backupPath);
+            }
+            catch
+            {
+                TryDeleteFile(tempPath);
+                throw;
+            }
+        }
+
         internal static bool TryRollbackFiles(
             string targetConfigPath,
             bool configOriginallyExisted,

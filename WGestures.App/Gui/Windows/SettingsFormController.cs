@@ -106,21 +106,74 @@ namespace WGestures.App.Gui.Windows
 
             set
             {
-
-                if(value != null)
+                try
                 {
-                    if (PauseResumeHotkey != null && value.Value.Equals(PauseResumeHotkey.Value) ) return;
-                    //use null action here cus we use _hotkeyMgr.HotKeyPreview event in Program class
-                    _hotkeyMgr.RegisterHotKey(ConfigKeys.PauseResumeHotKey, value.Value, null);
-                }else
+                    ApplyPauseResumeHotKey(
+                        value,
+                        PauseResumeHotkey,
+                        hk => _hotkeyMgr.RegisterHotKey(ConfigKeys.PauseResumeHotKey, hk, null),
+                        () => _hotkeyMgr.UnRegisterHotKey(ConfigKeys.PauseResumeHotKey),
+                        bytes => _config.Set(ConfigKeys.PauseResumeHotKey, bytes),
+                        throwOnConflict: true);
+                }
+                catch (Exception ex)
                 {
-                    if (PauseResumeHotkey == null) return;
-                    _hotkeyMgr.UnRegisterHotKey(ConfigKeys.PauseResumeHotKey);
+                    MessageBox.Show(
+                        ex.Message,
+                        Application.ProductName,
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
                 }
 
-                _config.Set(ConfigKeys.PauseResumeHotKey, value == null ?  new byte[0] : value.Value.ToBytes());
-
                 OnPropertyChanged("PauseResumeHotKey");
+            }
+        }
+
+        internal static void ApplyPauseResumeHotKey(
+            GlobalHotKeyManager.HotKey? target,
+            GlobalHotKeyManager.HotKey? current,
+            Func<GlobalHotKeyManager.HotKey, bool> registerHotKey,
+            Action unregisterHotKey,
+            Action<byte[]> setConfigBytes,
+            bool throwOnConflict)
+        {
+            if (target != null)
+            {
+                if (current != null && target.Value.Equals(current.Value))
+                {
+                    setConfigBytes(target.Value.ToBytes());
+                    return;
+                }
+
+                if (!registerHotKey(target.Value))
+                {
+                    // GlobalHotKeyManager unregisters the old key before attempting the new one; restore prior key if any.
+                    var restoredOld = true;
+                    if (current != null)
+                    {
+                        restoredOld = registerHotKey(current.Value);
+                    }
+
+                    var message = restoredOld
+                        ? "暂停/继续快捷键已被其他程序占用，注册失败。"
+                        : "暂停/继续快捷键已被其他程序占用，且恢复原快捷键失败。";
+                    if (throwOnConflict)
+                    {
+                        throw new InvalidOperationException(message);
+                    }
+                    return;
+                }
+
+                setConfigBytes(target.Value.ToBytes());
+            }
+            else
+            {
+                if (current != null)
+                {
+                    unregisterHotKey();
+                }
+
+                setConfigBytes(new byte[0]);
             }
         }
 
@@ -511,6 +564,31 @@ namespace WGestures.App.Gui.Windows
                 saveIntentStore?.Invoke();
                 onIntentStoreChanged?.Invoke();
 
+                // Now that restore succeeded, preserve the user's pre-restore in-memory state (including any unsaved edits)
+                // inside the user-facing backup files so unsaved edits are never lost.
+                try
+                {
+                    if (previousConfigSnapshot != null && !string.IsNullOrEmpty(result.PreviousConfigBackupPath))
+                    {
+                        ConfigBackupService.WriteInMemorySnapshotToBackup(
+                            result.PreviousConfigBackupPath,
+                            previousConfigSnapshot,
+                            null);
+                    }
+
+                    if (previousIntentSnapshot != null && !string.IsNullOrEmpty(result.PreviousGesturesBackupPath))
+                    {
+                        ConfigBackupService.WriteInMemorySnapshotToBackup(
+                            result.PreviousGesturesBackupPath,
+                            null,
+                            previousIntentSnapshot);
+                    }
+                }
+                catch (Exception backupEx)
+                {
+                    Debug.WriteLine("Updating backup with unsaved in-memory snapshot failed: " + backupEx);
+                }
+
                 return result;
             }
             catch (Exception ex)
@@ -629,14 +707,17 @@ namespace WGestures.App.Gui.Windows
             }
 
             var hotKeyBytes = _config.Get<byte[]>(ConfigKeys.PauseResumeHotKey, null);
-            if (hotKeyBytes != null && hotKeyBytes.Length == 8)
-            {
-                PauseResumeHotkey = GlobalHotKeyManager.HotKey.FromBytes(hotKeyBytes);
-            }
-            else
-            {
-                PauseResumeHotkey = null;
-            }
+            GlobalHotKeyManager.HotKey? targetHotKey = (hotKeyBytes != null && hotKeyBytes.Length == 8)
+                ? (GlobalHotKeyManager.HotKey?)GlobalHotKeyManager.HotKey.FromBytes(hotKeyBytes)
+                : null;
+            ApplyPauseResumeHotKey(
+                targetHotKey,
+                PauseResumeHotkey,
+                hk => _hotkeyMgr.RegisterHotKey(ConfigKeys.PauseResumeHotKey, hk, null),
+                () => _hotkeyMgr.UnRegisterHotKey(ConfigKeys.PauseResumeHotKey),
+                bytes => _config.Set(ConfigKeys.PauseResumeHotKey, bytes),
+                throwOnConflict: throwOnAutoStartError);
+            OnPropertyChanged("PauseResumeHotKey");
 
             AutoCheckForUpdate = _config.Get<bool>(ConfigKeys.AutoCheckForUpdate, false);
 

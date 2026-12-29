@@ -177,6 +177,26 @@ namespace WGestures.Core.Persistence.Impl
             }
         }
 
+        public void SaveTo(string targetPath)
+        {
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                throw new ArgumentException("targetPath");
+            }
+
+            using (var fs = new StreamWriter(targetPath))
+            using (var writer = new JsonTextWriter(fs))
+            {
+                ser.Serialize(writer, new SerializeWrapper
+                {
+                    Apps = Apps,
+                    FileVersion = FileVersion,
+                    Global = GlobalApp,
+                    HotCornerCommands = HotCornerCommands
+                });
+            }
+        }
+
         private void Serialize()
         {
             using (var fs = new StreamWriter(jsonPath))

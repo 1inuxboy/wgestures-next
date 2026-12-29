@@ -730,6 +730,163 @@ namespace WGestures.Tests
             Assert.Equal("original", reloadedCfg.Get<string>("ApplyMarker", null));
             Assert.True(reloadedStore.TryGetExeApp(@"c:\original\app.exe", out _));
             Assert.False(reloadedStore.TryGetExeApp(@"c:\incoming\app.exe", out _));
+
+            // Re-fetching live app from rolled-back store (as UI RefreshAllControlsAfterRestore does),
+            // continuing to edit, saving, and reloading from disk must persist cleanly.
+            Assert.True(liveStore.TryGetExeApp(@"c:\original\app.exe", out var reboundApp));
+            reboundApp.Name = "EditedAfterRollback";
+            liveStore.Save();
+
+            var afterEditStore = new JsonGestureIntentStore(liveGesturesPath, "3");
+            Assert.True(afterEditStore.TryGetExeApp(@"c:\original\app.exe", out var persistedApp));
+            Assert.Equal("EditedAfterRollback", persistedApp.Name);
+        }
+
+        [Fact]
+        public void ApplyPauseResumeHotKey_WhenNewHotKeyConflicts_TriggersTransactionRollbackAndRestoresOriginalHotKey()
+        {
+            var srcDir = Path.Combine(_tempDir, "hk_src");
+            var liveDir = Path.Combine(_tempDir, "hk_live");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(liveDir);
+
+            var origHotKey = new WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.HotKey(
+                WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.ModifierKeys.Control |
+                WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.ModifierKeys.Alt,
+                System.Windows.Forms.Keys.W);
+            var conflictingHotKey = new WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.HotKey(
+                WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.ModifierKeys.Control |
+                WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.ModifierKeys.Shift,
+                System.Windows.Forms.Keys.P);
+
+            // Incoming ZIP uses conflictingHotKey
+            var srcConfig = Path.Combine(srcDir, "config.plist");
+            var srcGestures = Path.Combine(srcDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, srcConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, srcGestures, overwrite: true);
+            var srcCfg = new PlistConfig(srcConfig);
+            srcCfg.Set(ConfigKeys.PauseResumeHotKey, conflictingHotKey.ToBytes());
+            srcCfg.Save();
+
+            var zipPath = Path.Combine(_tempDir, "hk-conflict.zip");
+            ConfigBackupService.ExportZipBackup(srcConfig, srcGestures, zipPath);
+
+            // Live config uses origHotKey
+            var liveConfigPath = Path.Combine(liveDir, "config.plist");
+            var liveGesturesPath = Path.Combine(liveDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, liveConfigPath, overwrite: true);
+            File.Copy(_defaultGesturesPath, liveGesturesPath, overwrite: true);
+            var liveCfg = new PlistConfig(liveConfigPath);
+            liveCfg.Set(ConfigKeys.PauseResumeHotKey, origHotKey.ToBytes());
+            liveCfg.Save();
+            var liveStore = new JsonGestureIntentStore(liveGesturesPath, "3");
+
+            WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.HotKey? registered = origHotKey;
+            var ex = Assert.Throws<ZipRestoreException>(() =>
+                WGestures.App.Gui.Windows.SettingsFormController.RestoreAndApplyTransaction(
+                    zipPath,
+                    liveConfigPath,
+                    liveGesturesPath,
+                    "1",
+                    "3",
+                    liveCfg,
+                    liveStore,
+                    reApplyConfig: () =>
+                    {
+                        var bytes = liveCfg.Get<byte[]>(ConfigKeys.PauseResumeHotKey, null);
+                        WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.HotKey? target =
+                            (bytes != null && bytes.Length == 8)
+                                ? (WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.HotKey?)
+                                    WGestures.Common.OsSpecific.Windows.GlobalHotKeyManager.HotKey.FromBytes(bytes)
+                                : null;
+                        WGestures.App.Gui.Windows.SettingsFormController.ApplyPauseResumeHotKey(
+                            target,
+                            registered,
+                            hk =>
+                            {
+                                // Simulate GlobalHotKeyManager unregistering old key before trying new key
+                                registered = null;
+                                if (hk.Equals(conflictingHotKey)) return false;
+                                registered = hk;
+                                return true;
+                            },
+                            () => { registered = null; },
+                            b => liveCfg.Set(ConfigKeys.PauseResumeHotKey, b),
+                            throwOnConflict: true);
+                    },
+                    saveConfig: () => liveCfg.Save(),
+                    saveIntentStore: () => liveStore.Save(),
+                    onIntentStoreChanged: () => { }));
+
+            Assert.Equal("apply", ex.Phase);
+            Assert.True(ex.RollbackAttempted);
+            Assert.True(ex.RollbackSucceeded);
+            Assert.Equal(origHotKey, registered);
+
+            var reloadedCfg = new PlistConfig(liveConfigPath);
+            Assert.Equal(origHotKey.ToBytes(), reloadedCfg.Get<byte[]>(ConfigKeys.PauseResumeHotKey));
+        }
+
+        [Fact]
+        public void RestoreAndApplyTransaction_Success_PreservesUnsavedInMemoryEditsInBackup()
+        {
+            var srcDir = Path.Combine(_tempDir, "unsaved_src");
+            var liveDir = Path.Combine(_tempDir, "unsaved_live");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(liveDir);
+
+            // Prepare incoming backup ZIP
+            var srcConfig = Path.Combine(srcDir, "config.plist");
+            var srcGestures = Path.Combine(srcDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, srcConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, srcGestures, overwrite: true);
+            var srcCfg = new PlistConfig(srcConfig);
+            srcCfg.Set("RestoreSourceMarker", "from-zip");
+            srcCfg.Save();
+
+            var zipPath = Path.Combine(_tempDir, "unsaved-restore.zip");
+            ConfigBackupService.ExportZipBackup(srcConfig, srcGestures, zipPath);
+
+            // Prepare live files on disk with app named "cmd"
+            var liveConfigPath = Path.Combine(liveDir, "config.plist");
+            var liveGesturesPath = Path.Combine(liveDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, liveConfigPath, overwrite: true);
+            File.Copy(_defaultGesturesPath, liveGesturesPath, overwrite: true);
+
+            var liveCfg = new PlistConfig(liveConfigPath);
+            var liveStore = new JsonGestureIntentStore(liveGesturesPath, "3");
+            Assert.True(liveStore.TryGetExeApp(@"c:\windows\system32\cmd.exe", out var cmdApp));
+
+            // Make UNSAVED in-memory edits (do NOT save to disk!)
+            cmdApp.Name = "UnsavedEdit";
+            liveCfg.Set("UnsavedConfigMarker", "in-memory-only");
+
+            var result = WGestures.App.Gui.Windows.SettingsFormController.RestoreAndApplyTransaction(
+                zipPath,
+                liveConfigPath,
+                liveGesturesPath,
+                "1",
+                "3",
+                liveCfg,
+                liveStore,
+                reApplyConfig: () => { },
+                saveConfig: () => liveCfg.Save(),
+                saveIntentStore: () => liveStore.Save(),
+                onIntentStoreChanged: () => { });
+
+            // Active state has restored ZIP contents
+            Assert.Equal("from-zip", liveCfg.Get<string>("RestoreSourceMarker", null));
+            Assert.False(liveCfg.IsSet("UnsavedConfigMarker"));
+
+            // User-facing backups MUST preserve the unsaved in-memory edits!
+            Assert.True(File.Exists(result.PreviousGesturesBackupPath));
+            var backupStore = new JsonGestureIntentStore(result.PreviousGesturesBackupPath, "3");
+            Assert.True(backupStore.TryGetExeApp(@"c:\windows\system32\cmd.exe", out var backedUpApp));
+            Assert.Equal("UnsavedEdit", backedUpApp.Name);
+
+            Assert.True(File.Exists(result.PreviousConfigBackupPath));
+            var backupCfg = new PlistConfig(result.PreviousConfigBackupPath);
+            Assert.Equal("in-memory-only", backupCfg.Get<string>("UnsavedConfigMarker", null));
         }
     }
 }
