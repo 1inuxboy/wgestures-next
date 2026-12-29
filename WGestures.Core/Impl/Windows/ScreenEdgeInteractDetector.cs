@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Fixed bottom-edge local coordinate calculation, cross-screen/DPI state reset, and uniform DPI threshold scaling.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -10,7 +13,7 @@ using WGestures.Common.OsSpecific.Windows;
 namespace WGestures.Core.Impl.Windows
 {
 
-    class EdgeInteractDetector : IDisposable
+    internal class EdgeInteractDetector : IDisposable
     {
         public bool Paused { get; set; }
 
@@ -80,9 +83,14 @@ namespace WGestures.Core.Impl.Windows
 
             var screenBounds = Common.OsSpecific.Windows.Screen.GetBoundsOrFallback(e.Pos);
             if (screenBounds.IsEmpty) return;
-            _screenBounds = screenBounds;
-          
-            _dpiScale = DpiHelper.GetDpiFactorForPoint(e.Pos);
+
+            var newDpiScale = DpiHelper.GetDpiFactorForPoint(e.Pos);
+            if (screenBounds != _screenBounds || Math.Abs(newDpiScale - _dpiScale) >= 0.001f)
+            {
+                _screenBounds = screenBounds;
+                _dpiScale = newDpiScale;
+                ResetInteractState();
+            }
 
             //convert pos to cursor screen coord
             var posOnCursorScreen = new Point(e.X - _screenBounds.X, e.Y - _screenBounds.Y);
@@ -90,6 +98,17 @@ namespace WGestures.Core.Impl.Windows
 
             //DetectCollide(e);
             DetectRub(posOnCursorScreen);
+        }
+
+        private void ResetInteractState()
+        {
+            _activeRubEdge = null;
+            _rubTimes = 0;
+            _rubPeakPos = 0;
+            _lastRubDir = 0;
+            _activeCollideEdge = null;
+            _hLastPtOutsideRedline = new PointAndTime();
+            _vLastPtOutsideRedline = new PointAndTime();
         }
 
 
@@ -214,15 +233,16 @@ namespace WGestures.Core.Impl.Windows
         private void DetectRub(Point p)
         {
             //todo: should be cofigurable
-            var MIN_MOVE = 80;
-            var RED_LINE_DIST = 50;
+            var MIN_MOVE = DpiHelper.ScaleByDpi(80, _dpiScale, 1);
+            var RED_LINE_DIST = DpiHelper.ScaleByDpi(50, _dpiScale, 1);
             var TRIGGER_INTERVAL = 1500;
-            var EDGE_THICK = (int)(16 * _dpiScale);
+            var EDGE_THICK = DpiHelper.ScaleByDpi(16, _dpiScale, 1);
+            var CORNER_EXCLUDE_DIST = DpiHelper.ScaleByDpi(100, _dpiScale, 1);
             var MOVES_REQUIERED = 4;
 
             if (_activeRubEdge == null)
             {
-                _activeRubEdge = GetActiveEdge(p, EDGE_THICK);
+                _activeRubEdge = GetActiveEdge(p, EDGE_THICK, CORNER_EXCLUDE_DIST);
                 if (_activeRubEdge == null) return;
 
                 _lastRubTriggerTime = DateTime.UtcNow;
@@ -242,7 +262,7 @@ namespace WGestures.Core.Impl.Windows
                     return;
                 }
 
-                if (GetActiveEdge(p, EDGE_THICK) != _activeRubEdge)
+                if (GetActiveEdge(p, EDGE_THICK, CORNER_EXCLUDE_DIST) != _activeRubEdge)
                 {
                     _activeRubEdge = null;
                     return;
@@ -333,16 +353,21 @@ namespace WGestures.Core.Impl.Windows
 
         private int GetDistToEdge(ScreenEdge e, Point p)
         {
+            return CalculateDistToEdge(e, p, _screenBounds);
+        }
+
+        public static int CalculateDistToEdge(ScreenEdge e, Point localPos, Rectangle screenBounds)
+        {
             switch (e)
             {
                 case ScreenEdge.Left:
-                    return p.X;
+                    return localPos.X;
                 case ScreenEdge.Right:
-                    return _screenBounds.Width - p.X;
+                    return screenBounds.Width - localPos.X;
                 case ScreenEdge.Top:
-                    return p.Y;
+                    return localPos.Y;
                 default:
-                    return _screenBounds.Bottom - p.Y;
+                    return screenBounds.Height - localPos.Y;
             }
         }
 

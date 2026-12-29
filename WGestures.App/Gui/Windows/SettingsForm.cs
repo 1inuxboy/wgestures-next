@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Added safe ZIP backup export/restore UI with command-risk warning and phase-aware error handling.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Collections;
 using System.Configuration;
 using System.Diagnostics;
@@ -265,12 +268,12 @@ namespace WGestures.App.Gui.Windows
 
                 if (saveDialog.ShowDialog(this) != DialogResult.OK) return;
 
-                ApplyListAppsOrder();
-                Controller.IntentStore.Save();
-                Controller.Config.Save();
-
                 try
                 {
+                    ApplyListAppsOrder();
+                    Controller.IntentStore.Save();
+                    Controller.Config.Save();
+
                     Controller.ExportZipBackup(saveDialog.FileName);
                     MessageBox.Show(
                         "配置备份导出成功：\n" + saveDialog.FileName,
@@ -300,26 +303,49 @@ namespace WGestures.App.Gui.Windows
                 if (openDialog.ShowDialog(this) != DialogResult.OK) return;
 
                 var confirm = MessageBox.Show(
-                    "从备份恢复将覆盖当前的配置与手势设置。\n恢复前会自动将当前配置备份到 user-data 目录。\n\n确定继续吗？",
+                    "从备份恢复将覆盖当前的配置与手势设置。\n" +
+                    "恢复前会自动将当前配置备份到 user-data 目录。\n\n" +
+                    "安全提示：手势配置可能包含自定义命令或脚本，请仅导入您信任来源的备份文件。\n\n确定继续吗？",
                     "从备份恢复",
                     MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Question);
+                    MessageBoxIcon.Warning);
                 if (confirm != DialogResult.Yes) return;
-
-                ApplyListAppsOrder();
-                Controller.IntentStore.Save();
-                Controller.Config.Save();
 
                 try
                 {
+                    // 先校验 ZIP 备份文件，通过后再保存当前活动文件并执行恢复
+                    ConfigBackupService.ValidateZipBackup(
+                        openDialog.FileName,
+                        AppSettings.ConfigFileVersion,
+                        AppSettings.GesturesFileVersion);
+
+                    ApplyListAppsOrder();
+                    Controller.IntentStore.Save();
+                    Controller.Config.Save();
+
                     ZipRestoreResult restoreResult;
                     SuspendDrawingControl.SuspendDrawing(this);
                     try
                     {
                         restoreResult = Controller.RestoreFromZipBackup(openDialog.FileName);
-                        if (listApps.Items.Count > 0) LoadApps();
-                        LoadHotCornerCommands();
-                        settingsFormControllerBindingSource.ResetBindings(false);
+                        try
+                        {
+                            if (listApps.Items.Count > 0) LoadApps();
+                            LoadHotCornerCommands();
+                            settingsFormControllerBindingSource.ResetBindings(false);
+                        }
+                        catch (Exception refreshEx)
+                        {
+                            throw new ZipRestoreException(
+                                "refresh",
+                                refreshEx.Message,
+                                diskModified: true,
+                                rollbackAttempted: false,
+                                rollbackSucceeded: false,
+                                previousConfigBackupPath: restoreResult.PreviousConfigBackupPath,
+                                previousGesturesBackupPath: restoreResult.PreviousGesturesBackupPath,
+                                innerException: refreshEx);
+                        }
                     }
                     finally
                     {
@@ -342,6 +368,14 @@ namespace WGestures.App.Gui.Windows
                     }
 
                     MessageBox.Show(msg, "从备份恢复", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (ZipRestoreException zex)
+                {
+                    MessageBox.Show(
+                        zex.FormatUserMessage(),
+                        "从备份恢复失败",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
                 }
                 catch (Exception ex)
                 {

@@ -261,8 +261,10 @@ namespace WGestures.Tests
             var badZip = Path.Combine(_tempDir, "not-a-zip.zip");
             File.WriteAllText(badZip, "this is definitely not a zip archive", Encoding.UTF8);
 
-            Assert.Throws<InvalidDataException>(() =>
+            var ex = Assert.Throws<ZipRestoreException>(() =>
                 ConfigBackupService.RestoreFromZipBackup(badZip, liveConfigPath, liveGesturesPath, "1", "3"));
+            Assert.False(ex.DiskModified);
+            Assert.IsType<InvalidDataException>(ex.InnerException);
 
             Assert.Equal(origConfig, File.ReadAllText(liveConfigPath, Encoding.UTF8));
             Assert.Equal(origGestures, File.ReadAllText(liveGesturesPath, Encoding.UTF8));
@@ -287,8 +289,10 @@ namespace WGestures.Tests
                 archive.CreateEntryFromFile(_defaultConfigPath, "config.plist");
             }
 
-            Assert.Throws<InvalidDataException>(() =>
+            var ex = Assert.Throws<ZipRestoreException>(() =>
                 ConfigBackupService.RestoreFromZipBackup(incompleteZip, liveConfigPath, liveGesturesPath, "1", "3"));
+            Assert.False(ex.DiskModified);
+            Assert.IsType<InvalidDataException>(ex.InnerException);
 
             Assert.Equal(origConfig, File.ReadAllText(liveConfigPath, Encoding.UTF8));
             Assert.Equal(origGestures, File.ReadAllText(liveGesturesPath, Encoding.UTF8));
@@ -317,8 +321,10 @@ namespace WGestures.Tests
                 archive.CreateEntryFromFile(badInnerGestures, "gestures.wg2");
             }
 
-            Assert.Throws<InvalidDataException>(() =>
+            var ex = Assert.Throws<ZipRestoreException>(() =>
                 ConfigBackupService.RestoreFromZipBackup(badContentZip, liveConfigPath, liveGesturesPath, "1", "3"));
+            Assert.False(ex.DiskModified);
+            Assert.IsType<InvalidDataException>(ex.InnerException);
 
             Assert.Equal(origConfig, File.ReadAllText(liveConfigPath, Encoding.UTF8));
             Assert.Equal(origGestures, File.ReadAllText(liveGesturesPath, Encoding.UTF8));
@@ -350,12 +356,200 @@ namespace WGestures.Tests
                 archive.CreateEntryFromFile(_defaultGesturesPath, "gestures.wg2");
             }
 
-            Assert.Throws<InvalidDataException>(() =>
+            var ex = Assert.Throws<ZipRestoreException>(() =>
                 ConfigBackupService.RestoreFromZipBackup(badVersionZip, liveConfigPath, liveGesturesPath, "1", "3"));
+            Assert.False(ex.DiskModified);
+            Assert.IsType<InvalidDataException>(ex.InnerException);
 
             Assert.Equal(origConfig, File.ReadAllText(liveConfigPath, Encoding.UTF8));
             Assert.Equal(origGestures, File.ReadAllText(liveGesturesPath, Encoding.UTF8));
             Assert.Empty(Directory.GetFiles(_tempDir, "*.bak.*"));
+        }
+
+        [Fact]
+        public void ValidateZipBackup_RejectsCrossDirectoryPairDuplicateEntriesAndOversizedEntry()
+        {
+            var crossDirZip = Path.Combine(_tempDir, "cross-dir.zip");
+            using (var fs = new FileStream(crossDirZip, FileMode.CreateNew))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                archive.CreateEntryFromFile(_defaultConfigPath, "dirA/config.plist");
+                archive.CreateEntryFromFile(_defaultGesturesPath, "dirB/gestures.wg2");
+            }
+            Assert.Throws<InvalidDataException>(() =>
+                ConfigBackupService.ValidateZipBackup(crossDirZip, "1", "3"));
+
+            var duplicateZip = Path.Combine(_tempDir, "dup.zip");
+            using (var fs = new FileStream(duplicateZip, FileMode.CreateNew))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                archive.CreateEntryFromFile(_defaultConfigPath, "config.plist");
+                archive.CreateEntryFromFile(_defaultConfigPath, "sub/config.plist");
+                archive.CreateEntryFromFile(_defaultGesturesPath, "gestures.wg2");
+            }
+            Assert.Throws<InvalidDataException>(() =>
+                ConfigBackupService.ValidateZipBackup(duplicateZip, "1", "3"));
+
+            var normalZip = Path.Combine(_tempDir, "size-limit.zip");
+            using (var fs = new FileStream(normalZip, FileMode.CreateNew))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                archive.CreateEntryFromFile(_defaultConfigPath, "config.plist");
+                archive.CreateEntryFromFile(_defaultGesturesPath, "gestures.wg2");
+            }
+            // Enforce tiny limit (100 bytes) to verify streaming byte cap
+            Assert.Throws<InvalidDataException>(() =>
+                ConfigBackupService.ValidateZipBackup(normalZip, "1", "3", maxEntryBytes: 100));
+        }
+
+        [Fact]
+        public void ValidateAndLoadGestures_RejectsDisallowedTypeInJson()
+        {
+            var maliciousPath = Path.Combine(_tempDir, "malicious.wg2");
+            var payload = "{\"FileVersion\":\"3\",\"Global\":{\"$type\":\"System.Diagnostics.Process, System\"},\"Apps\":{},\"HotCornerCommands\":[]}";
+            File.WriteAllText(maliciousPath, payload, Encoding.UTF8);
+
+            Assert.ThrowsAny<Exception>(() =>
+                ConfigBackupService.ValidateAndLoadGestures(maliciousPath, "3"));
+        }
+
+        [Fact]
+        public void ValidateAndLoadConfig_RejectsMissingAutoStartWrongTypeAndOutOfRangeValues()
+        {
+            var missingKeyPath = Path.Combine(_tempDir, "missing_autostart.plist");
+            var plistText = File.ReadAllText(_defaultConfigPath, Encoding.UTF8)
+                .Replace("<key>AutoStart</key>\r\n    <true />", "")
+                .Replace("<key>AutoStart</key>\n    <true />", "");
+            File.WriteAllText(missingKeyPath, plistText, Encoding.UTF8);
+            Assert.Throws<InvalidDataException>(() =>
+                ConfigBackupService.ValidateAndLoadConfig(missingKeyPath, "1"));
+
+            var badTypePath = Path.Combine(_tempDir, "bad_type.plist");
+            File.Copy(_defaultConfigPath, badTypePath, overwrite: true);
+            var cfgBadType = new PlistConfig(badTypePath);
+            cfgBadType.Set(ConfigKeys.AutoStart, "not-a-bool");
+            cfgBadType.Save();
+            Assert.Throws<InvalidDataException>(() =>
+                ConfigBackupService.ValidateAndLoadConfig(badTypePath, "1"));
+
+            var badRangePath = Path.Combine(_tempDir, "bad_range.plist");
+            File.Copy(_defaultConfigPath, badRangePath, overwrite: true);
+            var cfgBadRange = new PlistConfig(badRangePath);
+            cfgBadRange.Set(ConfigKeys.PathTrackerInitialValidMove, 99999);
+            cfgBadRange.Save();
+            Assert.Throws<InvalidDataException>(() =>
+                ConfigBackupService.ValidateAndLoadConfig(badRangePath, "1"));
+        }
+
+        [Fact]
+        public void LoadFailSafeConfigs_LockedFile_ThrowsConfigAccessExceptionAndPreservesOriginal()
+        {
+            var liveDir = Path.Combine(_tempDir, "locked_load");
+            Directory.CreateDirectory(liveDir);
+            var configPath = Path.Combine(liveDir, "config.plist");
+            var gesturesPath = Path.Combine(liveDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, configPath, overwrite: true);
+            File.Copy(_defaultGesturesPath, gesturesPath, overwrite: true);
+            var originalContent = File.ReadAllText(configPath, Encoding.UTF8);
+
+            using (var lockStream = new FileStream(configPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Throws<ConfigAccessException>(() =>
+                    ConfigBackupService.LoadFailSafeConfigs(
+                        configPath,
+                        gesturesPath,
+                        _defaultConfigPath,
+                        _defaultGesturesPath,
+                        "1",
+                        "3"));
+            }
+
+            Assert.Equal(originalContent, File.ReadAllText(configPath, Encoding.UTF8));
+            Assert.Empty(Directory.GetFiles(liveDir, "*.bak.*"));
+        }
+
+        [Fact]
+        public void ExportZipBackup_RejectsTargetInsideActiveConfigDirectory()
+        {
+            var activeDir = Path.Combine(_tempDir, "active_export");
+            Directory.CreateDirectory(activeDir);
+            var configPath = Path.Combine(activeDir, "config.plist");
+            var gesturesPath = Path.Combine(activeDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, configPath, overwrite: true);
+            File.Copy(_defaultGesturesPath, gesturesPath, overwrite: true);
+
+            var insideZip = Path.Combine(activeDir, "backup.zip");
+            Assert.Throws<InvalidOperationException>(() =>
+                ConfigBackupService.ExportZipBackup(configPath, gesturesPath, insideZip));
+        }
+
+        [Fact]
+        public void RestoreFromZipBackup_WhenSecondTargetLocked_RollsBackFirstFileAndReportsBackups()
+        {
+            var srcDir = Path.Combine(_tempDir, "tx_src");
+            var liveDir = Path.Combine(_tempDir, "tx_live");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(liveDir);
+
+            var srcConfig = Path.Combine(srcDir, "config.plist");
+            var srcGestures = Path.Combine(srcDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, srcConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, srcGestures, overwrite: true);
+            var srcCfg = new PlistConfig(srcConfig);
+            srcCfg.Set("TxMarker", "new-from-zip");
+            srcCfg.Save();
+
+            var zipPath = Path.Combine(_tempDir, "tx-backup.zip");
+            ConfigBackupService.ExportZipBackup(srcConfig, srcGestures, zipPath);
+
+            var liveConfig = Path.Combine(liveDir, "config.plist");
+            var liveGestures = Path.Combine(liveDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, liveConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, liveGestures, overwrite: true);
+            var liveCfg = new PlistConfig(liveConfig);
+            liveCfg.Set("TxMarker", "original-live");
+            liveCfg.Save();
+
+            var originalLiveConfigText = File.ReadAllText(liveConfig, Encoding.UTF8);
+            var originalLiveGesturesText = File.ReadAllText(liveGestures, Encoding.UTF8);
+
+            // Lock second target (gestures.wg2) for read-only (allows BackupCorruptedFile to read, blocks File.Replace)
+            using (var lockStream = new FileStream(liveGestures, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var ex = Assert.Throws<ZipRestoreException>(() =>
+                    ConfigBackupService.RestoreFromZipBackup(zipPath, liveConfig, liveGestures, "1", "3"));
+
+                Assert.Equal("replace", ex.Phase);
+                Assert.True(ex.DiskModified);
+                Assert.True(ex.RollbackAttempted);
+                Assert.True(ex.RollbackSucceeded);
+                Assert.False(string.IsNullOrEmpty(ex.PreviousConfigBackupPath));
+                Assert.False(string.IsNullOrEmpty(ex.PreviousGesturesBackupPath));
+            }
+
+            // First target (config.plist) must be rolled back to its exact original content
+            Assert.Equal(originalLiveConfigText, File.ReadAllText(liveConfig, Encoding.UTF8));
+            Assert.Equal(originalLiveGesturesText, File.ReadAllText(liveGestures, Encoding.UTF8));
+        }
+
+        [Fact]
+        public void AbstractDictConfig_ReplaceWith_RemovesStaleKeysInsteadOfMerging()
+        {
+            var cfgPath1 = Path.Combine(_tempDir, "replace_1.plist");
+            var cfgPath2 = Path.Combine(_tempDir, "replace_2.plist");
+            File.Copy(_defaultConfigPath, cfgPath1, overwrite: true);
+            File.Copy(_defaultConfigPath, cfgPath2, overwrite: true);
+
+            var live = new PlistConfig(cfgPath1);
+            live.Set("StaleLocalOnlyKey", "should-disappear");
+
+            var incoming = new PlistConfig(cfgPath2);
+            incoming.Set("IncomingKey", "from-backup");
+
+            live.ReplaceWith(incoming);
+
+            Assert.False(live.IsSet("StaleLocalOnlyKey"));
+            Assert.Equal("from-backup", live.Get<string>("IncomingKey", null));
         }
     }
 }

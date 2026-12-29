@@ -1,19 +1,19 @@
-﻿using System;
-using System.Collections.Generic;
+﻿// WGestures Next — Modified 2026-12-29: Atomic temp-shortcut creation with read-back verification and fully-qualified/long-path normalization.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
-using System.Security.Principal;
 using System.Text;
-using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace WGestures.Common.OsSpecific.Windows
 {
     public static class AutoStarter
     {
-        //private const string RunLocation = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
 
         static string MakeShortcutPath(string identifier)
         {
@@ -27,8 +27,21 @@ namespace WGestures.Common.OsSpecific.Windows
 
         public static void Register(string identifier, string appPath)
         {
-            Unregister(identifier);
-            CreateShortcut(MakeShortcutPath(identifier), appPath);
+            var shortcutPath = MakeShortcutPath(identifier);
+            CreateShortcut(shortcutPath, appPath);
+
+            // Clean up legacy Run registry entry only after shortcut creation succeeds.
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                {
+                    key?.DeleteValue(identifier, throwOnMissingValue: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+            }
         }
 
         public static void Unregister(string identifier)
@@ -79,17 +92,20 @@ namespace WGestures.Common.OsSpecific.Windows
 
         public static bool EnsureShortcutRegistered(string shortcutPath, string appPath)
         {
+            return EnsureShortcutRegistered(shortcutPath, appPath, TryWriteShortcutFile);
+        }
+
+        internal static bool EnsureShortcutRegistered(
+            string shortcutPath,
+            string appPath,
+            Func<string, string, bool> shortcutWriter)
+        {
             if (IsShortcutRegistered(shortcutPath, appPath))
             {
                 return false;
             }
 
-            if (!string.IsNullOrWhiteSpace(shortcutPath) && File.Exists(shortcutPath))
-            {
-                File.Delete(shortcutPath);
-            }
-
-            CreateShortcut(shortcutPath, appPath);
+            CreateShortcutAtomic(shortcutPath, appPath, shortcutWriter);
             return true;
         }
 
@@ -118,9 +134,34 @@ namespace WGestures.Common.OsSpecific.Windows
                    string.Equals(actualWorkingDir, expectedWorkingDir, StringComparison.OrdinalIgnoreCase);
         }
 
-        public static string NormalizePath(string path)
+        public static bool IsFullyQualifiedWindowsPath(string path)
         {
             if (string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+
+            var trimmed = path.Trim();
+            if (trimmed.Length < 3)
+            {
+                return false;
+            }
+
+            if (trimmed.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                var rest = trimmed.Substring(2);
+                var sep = rest.IndexOfAny(new[] { '\\', '/' });
+                return sep > 0 && sep + 1 < rest.Length;
+            }
+
+            var drive = trimmed[0];
+            var isLetter = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+            return isLetter && trimmed[1] == ':' && (trimmed[2] == '\\' || trimmed[2] == '/');
+        }
+
+        public static string NormalizePath(string path)
+        {
+            if (!IsFullyQualifiedWindowsPath(path))
             {
                 return null;
             }
@@ -128,6 +169,8 @@ namespace WGestures.Common.OsSpecific.Windows
             try
             {
                 var fullPath = Path.GetFullPath(path.Trim());
+                fullPath = TryExpandLongPath(fullPath);
+
                 var root = Path.GetPathRoot(fullPath);
                 if (!string.Equals(fullPath, root, StringComparison.OrdinalIgnoreCase))
                 {
@@ -140,6 +183,34 @@ namespace WGestures.Common.OsSpecific.Windows
             {
                 return null;
             }
+        }
+
+        private static string TryExpandLongPath(string fullPath)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return fullPath;
+            if (!File.Exists(fullPath) && !Directory.Exists(fullPath)) return fullPath;
+
+            try
+            {
+                var buffer = new StringBuilder(Math.Max(260, fullPath.Length + 64));
+                var len = GetLongPathName(fullPath, buffer, (uint)buffer.Capacity);
+                if (len > buffer.Capacity)
+                {
+                    buffer.EnsureCapacity((int)len + 1);
+                    len = GetLongPathName(fullPath, buffer, (uint)buffer.Capacity);
+                }
+
+                if (len > 0 && len < buffer.Capacity)
+                {
+                    return buffer.ToString();
+                }
+            }
+            catch
+            {
+                // Keep original fullPath if GetLongPathName is unavailable.
+            }
+
+            return fullPath;
         }
 
         public static bool TryReadShortcut(string shortcutPath, out string targetPath, out string workingDirectory)
@@ -182,30 +253,105 @@ namespace WGestures.Common.OsSpecific.Windows
 
         public static void CreateShortcut(string shortcutPath, string targetFileLocation)
         {
+            CreateShortcutAtomic(shortcutPath, targetFileLocation, TryWriteShortcutFile);
+        }
+
+        internal static void CreateShortcutAtomic(
+            string shortcutPath,
+            string targetFileLocation,
+            Func<string, string, bool> shortcutWriter)
+        {
+            if (string.IsNullOrWhiteSpace(shortcutPath))
+            {
+                throw new ArgumentException("Shortcut path must not be empty.", nameof(shortcutPath));
+            }
+
+            var normalizedTarget = NormalizePath(targetFileLocation);
+            if (normalizedTarget == null)
+            {
+                throw new ArgumentException("Target executable path must be a fully qualified path.", nameof(targetFileLocation));
+            }
+
+            if (shortcutWriter == null)
+            {
+                throw new ArgumentNullException(nameof(shortcutWriter));
+            }
+
+            var dir = Path.GetDirectoryName(Path.GetFullPath(shortcutPath));
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            var baseName = Path.GetFileNameWithoutExtension(shortcutPath);
+            var tempShortcutPath = Path.Combine(
+                dir ?? string.Empty,
+                baseName + "." + Guid.NewGuid().ToString("N") + ".tmp.lnk");
+
+            try
+            {
+                if (!shortcutWriter(tempShortcutPath, normalizedTarget))
+                {
+                    throw new IOException("无法写入开机自启快捷方式临时文件：" + tempShortcutPath);
+                }
+
+                if (!IsShortcutRegistered(tempShortcutPath, normalizedTarget))
+                {
+                    throw new IOException("写入开机自启快捷方式后读回校验失败：" + tempShortcutPath);
+                }
+
+                if (File.Exists(shortcutPath))
+                {
+                    File.Replace(tempShortcutPath, shortcutPath, null, ignoreMetadataErrors: true);
+                }
+                else
+                {
+                    File.Move(tempShortcutPath, shortcutPath);
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tempShortcutPath))
+                    {
+                        File.Delete(tempShortcutPath);
+                    }
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+
+        private static bool TryWriteShortcutFile(string shortcutPath, string targetFileLocation)
+        {
             object shellObj = null;
             object shortcutObj = null;
             try
             {
                 var shellType = Type.GetTypeFromProgID("WScript.Shell");
-                if (shellType == null) return;
+                if (shellType == null) return false;
 
                 shellObj = Activator.CreateInstance(shellType);
                 dynamic shell = shellObj;
                 shortcutObj = shell.CreateShortcut(shortcutPath);
                 dynamic shortcut = shortcutObj;
 
-                shortcut.TargetPath = targetFileLocation;                 // The path of the file that will launch when the shortcut is run
+                shortcut.TargetPath = targetFileLocation;
                 var workingDir = Path.GetDirectoryName(targetFileLocation);
                 if (!string.IsNullOrEmpty(workingDir))
                 {
                     shortcut.WorkingDirectory = workingDir;
                 }
                 shortcut.Save();
+                return File.Exists(shortcutPath);
             }
             catch (Exception e)
             {
                 Debug.WriteLine(e);
-                //may be intercepted by 360 etc. ignore...
+                return false;
             }
             finally
             {

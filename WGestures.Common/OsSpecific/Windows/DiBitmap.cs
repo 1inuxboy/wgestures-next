@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Made DiBitmap.Dispose idempotent with handle zeroing and GC.SuppressFinalize.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -114,48 +117,50 @@ namespace WGestures.Common.OsSpecific.Windows
             return _graphics;
         }
 
+        private bool _disposed;
+
         public void EndDraw()
         {
+            if (_disposed || _memDc == IntPtr.Zero || _oldObject == IntPtr.Zero) return;
             Native.SelectObject(_memDc, _oldObject);
         }
 
         public void Dispose()
         {
-            if (_graphics != null)
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            if (disposing)
             {
-                _graphics.Dispose();
-                _graphics = null;
+                if (_graphics != null)
+                {
+                    _graphics.Dispose();
+                    _graphics = null;
+                }
             }
 
-            Native.SelectObject(_memDc, _oldObject);
-            Native.DeleteDC(_memDc);
+            if (_memDc != IntPtr.Zero)
+            {
+                if (_oldObject != IntPtr.Zero)
+                {
+                    Native.SelectObject(_memDc, _oldObject);
+                    _oldObject = IntPtr.Zero;
+                }
+
+                Native.DeleteDC(_memDc);
+                _memDc = IntPtr.Zero;
+            }
 
             if (HBitmap != IntPtr.Zero)
             {
                 Native.DeleteObject(HBitmap);
                 HBitmap = IntPtr.Zero;
-            }
-
-        }
-
-        public void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                Dispose();
-                GC.SuppressFinalize(this);
-            }
-            else
-            {
-                if (HBitmap != IntPtr.Zero)
-                {
-                    Native.DeleteObject(HBitmap);
-                    HBitmap = IntPtr.Zero;
-                }
-
-                Native.SelectObject(_memDc, _oldObject);
-                Native.DeleteDC(_memDc);
-
             }
         }
 

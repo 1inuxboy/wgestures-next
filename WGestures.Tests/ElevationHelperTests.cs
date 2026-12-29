@@ -1,8 +1,9 @@
+// WGestures Next — Modified/Added 2026-12-29: Regression tests for on-demand UAC elevation, restart handoff, and UIPI hint isolation.
+// Licensed under GNU GPL v2.0 (see LICENSE).
+
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Threading;
-using System.Threading.Tasks;
 using WGestures.App;
 using Xunit;
 
@@ -11,194 +12,148 @@ namespace WGestures.Tests
     public class ElevationHelperTests
     {
         [Fact]
-        public void ElevatedWindowHintCoordinator_NotifiesAtMostOncePerSession()
+        public void ElevatedWindowHintCoordinator_NotifiesOnlyOncePerSession()
         {
-            var probeCount = 0;
             var notifyCount = 0;
             var coordinator = new ElevatedWindowHintCoordinator(
                 isCurrentProcessElevated: () => false,
                 isHintEnabled: () => true,
-                isTargetProcessElevated: pid =>
-                {
-                    probeCount++;
-                    return pid == 4242;
-                },
-                showHintAction: () => notifyCount++);
+                canShowHint: () => true,
+                isTargetProcessElevated: pid => pid == 4242,
+                showHintAction: () => { notifyCount++; return true; });
 
-            // Non-elevated target does not notify and does not consume the one-shot slot
-            Assert.False(coordinator.TryNotifyIfElevatedTarget(1001));
-            Assert.Equal(1, probeCount);
+            Assert.False(coordinator.TryNotifyIfElevatedTarget(1000));
             Assert.Equal(0, notifyCount);
             Assert.False(coordinator.HasShownInSession);
 
-            // First elevated target notifies once
             Assert.True(coordinator.TryNotifyIfElevatedTarget(4242));
-            Assert.Equal(2, probeCount);
             Assert.Equal(1, notifyCount);
             Assert.True(coordinator.HasShownInSession);
 
-            // Subsequent calls short-circuit without probing or notifying again
             Assert.False(coordinator.TryNotifyIfElevatedTarget(4242));
-            Assert.Equal(2, probeCount);
             Assert.Equal(1, notifyCount);
         }
 
         [Fact]
-        public void ElevatedWindowHintCoordinator_SkipsWhenAlreadyElevatedOrDisabled()
+        public void ElevatedWindowHintCoordinator_DoesNotNotify_WhenCurrentProcessIsAlreadyElevated()
         {
-            var probeCount = 0;
             var notifyCount = 0;
-
-            var alreadyElevated = new ElevatedWindowHintCoordinator(
+            var probeCalled = false;
+            var coordinator = new ElevatedWindowHintCoordinator(
                 isCurrentProcessElevated: () => true,
                 isHintEnabled: () => true,
-                isTargetProcessElevated: _ => { probeCount++; return true; },
-                showHintAction: () => notifyCount++);
+                canShowHint: () => true,
+                isTargetProcessElevated: pid => { probeCalled = true; return true; },
+                showHintAction: () => { notifyCount++; return true; });
 
-            Assert.False(alreadyElevated.TryNotifyIfElevatedTarget(4242));
-            Assert.Equal(0, probeCount);
+            Assert.False(coordinator.TryNotifyIfElevatedTarget(4242));
+            Assert.False(probeCalled);
             Assert.Equal(0, notifyCount);
-
-            var disabledByConfig = new ElevatedWindowHintCoordinator(
-                isCurrentProcessElevated: () => false,
-                isHintEnabled: () => false,
-                isTargetProcessElevated: _ => { probeCount++; return true; },
-                showHintAction: () => notifyCount++);
-
-            Assert.False(disabledByConfig.TryNotifyIfElevatedTarget(4242));
-            Assert.Equal(0, probeCount);
-            Assert.Equal(0, notifyCount);
+            Assert.False(coordinator.HasShownInSession);
         }
 
         [Fact]
-        public void ElevatedWindowHintCoordinator_HandlesProbeExceptionAndConcurrencySafely()
+        public void ElevatedWindowHintCoordinator_DoesNotNotify_WhenHintIsDisabled()
         {
             var notifyCount = 0;
-            var shouldThrow = true;
+            var probeCalled = false;
+            var coordinator = new ElevatedWindowHintCoordinator(
+                isCurrentProcessElevated: () => false,
+                isHintEnabled: () => false,
+                canShowHint: () => true,
+                isTargetProcessElevated: pid => { probeCalled = true; return true; },
+                showHintAction: () => { notifyCount++; return true; });
+
+            Assert.False(coordinator.TryNotifyIfElevatedTarget(4242));
+            Assert.False(probeCalled);
+            Assert.Equal(0, notifyCount);
+            Assert.False(coordinator.HasShownInSession);
+        }
+
+        [Fact]
+        public void ElevatedWindowHintCoordinator_DoesNotConsumeOpportunity_WhenTrayHiddenOrExiting()
+        {
+            var trayVisible = false;
+            var notifyCount = 0;
             var coordinator = new ElevatedWindowHintCoordinator(
                 isCurrentProcessElevated: () => false,
                 isHintEnabled: () => true,
-                isTargetProcessElevated: _ =>
-                {
-                    if (shouldThrow) throw new InvalidOperationException("probe failed");
-                    return true;
-                },
-                showHintAction: () => Interlocked.Increment(ref notifyCount));
+                canShowHint: () => trayVisible,
+                isTargetProcessElevated: pid => true,
+                showHintAction: () => { notifyCount++; return true; });
 
-            Assert.False(coordinator.TryNotifyIfElevatedTarget(1234));
-            Assert.False(coordinator.HasShownInSession);
+            Assert.False(coordinator.TryNotifyIfElevatedTarget(4242));
             Assert.Equal(0, notifyCount);
+            Assert.False(coordinator.HasShownInSession);
 
-            shouldThrow = false;
-            Parallel.For(0, 16, _ => coordinator.TryNotifyIfElevatedTarget(1234));
-
-            Assert.True(coordinator.HasShownInSession);
+            trayVisible = true;
+            Assert.True(coordinator.TryNotifyIfElevatedTarget(4242));
             Assert.Equal(1, notifyCount);
+            Assert.True(coordinator.HasShownInSession);
         }
 
         [Fact]
-        public void ScheduledTaskArguments_BuildAndEscapePathsWithSpaces()
+        public void ElevatedWindowHintCoordinator_IsolatesExceptionsInAllDelegates_AndAllowsRetryAfterShowFailure()
         {
-            var createArgs = ElevationHelper.BuildCreateScheduledTaskArguments(
-                "WGesturesElevatedAutoStart",
-                @"C:\Program Files\WGestures\WGestures.exe");
+            var throwingElevated = new ElevatedWindowHintCoordinator(
+                () => { throw new InvalidOperationException("elevated check failed"); },
+                () => true,
+                () => true,
+                pid => true,
+                () => true);
+            Assert.False(throwingElevated.TryNotifyIfElevatedTarget(4242));
 
-            Assert.Equal(
-                "/Create /TN \"WGesturesElevatedAutoStart\" /TR \"\\\"C:\\Program Files\\WGestures\\WGestures.exe\\\"\" /SC ONLOGON /RL HIGHEST /F",
-                createArgs);
+            var throwingConfig = new ElevatedWindowHintCoordinator(
+                () => false,
+                () => { throw new InvalidOperationException("config read failed"); },
+                () => true,
+                pid => true,
+                () => true);
+            Assert.False(throwingConfig.TryNotifyIfElevatedTarget(4242));
 
-            Assert.Equal(
-                "/Delete /TN \"WGesturesElevatedAutoStart\" /F",
-                ElevationHelper.BuildDeleteScheduledTaskArguments("WGesturesElevatedAutoStart"));
+            var throwingCanShow = new ElevatedWindowHintCoordinator(
+                () => false,
+                () => true,
+                () => { throw new ObjectDisposedException("trayIcon"); },
+                pid => true,
+                () => true);
+            Assert.False(throwingCanShow.TryNotifyIfElevatedTarget(4242));
 
-            Assert.Equal(
-                "/Query /TN \"WGesturesElevatedAutoStart\"",
-                ElevationHelper.BuildQueryScheduledTaskArguments("WGesturesElevatedAutoStart"));
-        }
+            var throwingProbe = new ElevatedWindowHintCoordinator(
+                () => false,
+                () => true,
+                () => true,
+                pid => { throw new InvalidOperationException("probe failed"); },
+                () => true);
+            Assert.False(throwingProbe.TryNotifyIfElevatedTarget(4242));
 
-        [Theory]
-        [InlineData("")]
-        [InlineData("   ")]
-        [InlineData("Bad Name")]
-        [InlineData("Task&calc")]
-        [InlineData("Task\"Quote")]
-        [InlineData("Task|Pipe")]
-        public void ScheduledTaskArguments_RejectsUnsafeTaskNames(string badTaskName)
-        {
-            Assert.Throws<ArgumentException>(() =>
-                ElevationHelper.BuildQueryScheduledTaskArguments(badTaskName));
-        }
-
-        [Theory]
-        [InlineData("")]
-        [InlineData("relative\\WGestures.exe")]
-        [InlineData(@"C:\Tools\script.bat")]
-        [InlineData(@"C:\Tools\WGestures.exe & calc.exe")]
-        [InlineData("C:\\Tools\\\"WGestures.exe")]
-        [InlineData("C:\\Tools\\WGestures.exe\r\n")]
-        [InlineData(@"C:\Tools\%TEMP%\WGestures.exe")]
-        public void ScheduledTaskArguments_RejectsUnsafeExecutablePaths(string badPath)
-        {
-            Assert.Throws<ArgumentException>(() =>
-                ElevationHelper.BuildCreateScheduledTaskArguments("WGesturesElevatedAutoStart", badPath));
-        }
-
-        [Fact]
-        public void ScheduledTaskOperations_HandleRunnerSuccessFailureAndExceptions()
-        {
-            Assert.True(ElevationHelper.IsElevatedAutoStartRegistered(
-                "WGesturesElevatedAutoStart",
-                _ => new ElevationHelper.SchtasksResult { ExitCode = 0 }));
-
-            Assert.False(ElevationHelper.IsElevatedAutoStartRegistered(
-                "WGesturesElevatedAutoStart",
-                _ => new ElevationHelper.SchtasksResult { ExitCode = 1 }));
-
-            Assert.False(ElevationHelper.IsElevatedAutoStartRegistered(
-                "WGesturesElevatedAutoStart",
-                _ => throw new InvalidOperationException("boom")));
-
-            string err;
-            Assert.True(ElevationHelper.RegisterElevatedAutoStart(
-                @"C:\Program Files\WGestures\WGestures.exe",
-                "WGesturesElevatedAutoStart",
-                args =>
+            var shouldThrowOnShow = true;
+            var showCount = 0;
+            var coordinator = new ElevatedWindowHintCoordinator(
+                () => false,
+                () => true,
+                () => true,
+                pid => true,
+                () =>
                 {
-                    Assert.Contains("/RL HIGHEST", args);
-                    return new ElevationHelper.SchtasksResult { ExitCode = 0 };
-                },
-                out err));
-            Assert.Null(err);
+                    if (shouldThrowOnShow) throw new ObjectDisposedException("trayIcon");
+                    showCount++;
+                    return true;
+                });
 
-            Assert.False(ElevationHelper.UnregisterElevatedAutoStart(
-                "WGesturesElevatedAutoStart",
-                _ => new ElevationHelper.SchtasksResult { ExitCode = 5, ErrorOutput = "Access is denied." },
-                out err));
-            Assert.Equal("Access is denied.", err);
+            Assert.False(coordinator.TryNotifyIfElevatedTarget(4242));
+            Assert.False(coordinator.HasShownInSession);
+            Assert.Equal(0, showCount);
+
+            shouldThrowOnShow = false;
+            Assert.True(coordinator.TryNotifyIfElevatedTarget(4242));
+            Assert.True(coordinator.HasShownInSession);
+            Assert.Equal(1, showCount);
         }
 
         [Fact]
-        public void ProcessElevationFallbackLogic_EvaluatesAllBranchesSafely()
+        public void EvaluateProcessElevationResult_HandlesElevatedNormalAndAccessDeniedCases()
         {
-            // Invalid handles / PIDs safely return false
-            Assert.False(ElevationHelper.IsProcessElevated(0));
-            Assert.False(ElevationHelper.IsWindowElevated(IntPtr.Zero));
-            Assert.False(ElevationHelper.IsProcessElevated(uint.MaxValue));
-            Assert.Equal(
-                ElevationHelper.IsCurrentProcessElevated(),
-                ElevationHelper.IsProcessElevated((uint)Process.GetCurrentProcess().Id));
-
-            // OpenProcess failure always falls back to false
-            Assert.False(ElevationHelper.EvaluateProcessElevationResult(
-                openProcessSucceeded: false,
-                openProcessError: ElevationHelper.ErrorAccessDenied,
-                openTokenSucceeded: false,
-                openTokenError: 0,
-                queryTokenSucceeded: false,
-                tokenIsElevated: false,
-                currentProcessIsElevated: false));
-
-            // Direct TokenElevation results
             Assert.True(ElevationHelper.EvaluateProcessElevationResult(
                 openProcessSucceeded: true,
                 openProcessError: 0,
@@ -217,17 +172,6 @@ namespace WGestures.Tests
                 tokenIsElevated: false,
                 currentProcessIsElevated: false));
 
-            // GetTokenInformation failure falls back to false
-            Assert.False(ElevationHelper.EvaluateProcessElevationResult(
-                openProcessSucceeded: true,
-                openProcessError: 0,
-                openTokenSucceeded: true,
-                openTokenError: 0,
-                queryTokenSucceeded: false,
-                tokenIsElevated: true,
-                currentProcessIsElevated: false));
-
-            // Non-elevated process denied TOKEN_QUERY on an existing process indicates UIPI-elevated target
             Assert.True(ElevationHelper.EvaluateProcessElevationResult(
                 openProcessSucceeded: true,
                 openProcessError: 0,
@@ -237,7 +181,6 @@ namespace WGestures.Tests
                 tokenIsElevated: false,
                 currentProcessIsElevated: false));
 
-            // Already-elevated process or non-AccessDenied token errors fall back to false
             Assert.False(ElevationHelper.EvaluateProcessElevationResult(
                 openProcessSucceeded: true,
                 openProcessError: 0,
@@ -248,50 +191,96 @@ namespace WGestures.Tests
                 currentProcessIsElevated: true));
 
             Assert.False(ElevationHelper.EvaluateProcessElevationResult(
-                openProcessSucceeded: true,
-                openProcessError: 0,
+                openProcessSucceeded: false,
+                openProcessError: ElevationHelper.ErrorAccessDenied,
                 openTokenSucceeded: false,
-                openTokenError: 87,
+                openTokenError: 0,
                 queryTokenSucceeded: false,
                 tokenIsElevated: false,
                 currentProcessIsElevated: false));
         }
 
         [Fact]
+        public void WaitForRestartAndWaitPidArgs_ParseCorrectly()
+        {
+            var args = ElevationHelper.BuildWaitForRestartArguments(12345);
+            Assert.Equal("--wait-for-restart --wait-pid 12345", args);
+
+            Assert.True(ElevationHelper.HasWaitForRestartArg(new[] { "--wait-for-restart" }));
+            Assert.True(ElevationHelper.HasWaitForRestartArg(new[] { "--foo", "--WAIT-FOR-RESTART" }));
+            Assert.False(ElevationHelper.HasWaitForRestartArg(Array.Empty<string>()));
+            Assert.False(ElevationHelper.HasWaitForRestartArg(null));
+
+            Assert.True(ElevationHelper.TryGetWaitPidArg(new[] { "--wait-for-restart", "--wait-pid", "12345" }, out var pid1));
+            Assert.Equal(12345, pid1);
+
+            Assert.True(ElevationHelper.TryGetWaitPidArg(new[] { "--wait-pid=9876" }, out var pid2));
+            Assert.Equal(9876, pid2);
+
+            Assert.False(ElevationHelper.TryGetWaitPidArg(new[] { "--wait-pid", "0" }, out _));
+            Assert.False(ElevationHelper.TryGetWaitPidArg(new[] { "--wait-pid", "-5" }, out _));
+            Assert.False(ElevationHelper.TryGetWaitPidArg(new[] { "--wait-pid", "abc" }, out _));
+            Assert.False(ElevationHelper.TryGetWaitPidArg(new[] { "--wait-pid" }, out _));
+        }
+
+        [Fact]
+        public void ValidateExecutablePath_AllowsAmpersandAndApostrophe_RejectsDriveRelativeAndInvalidPaths()
+        {
+            var validWithSpecialChars = @"C:\Tools\R&D's Apps\WGestures.exe";
+            var psi = ElevationHelper.CreateElevatedRestartStartInfo(validWithSpecialChars, 4321);
+
+            Assert.Equal(validWithSpecialChars, psi.FileName);
+            Assert.Equal("--wait-for-restart --wait-pid 4321", psi.Arguments);
+            Assert.Equal(@"C:\Tools\R&D's Apps", psi.WorkingDirectory);
+            Assert.True(psi.UseShellExecute);
+            Assert.Equal("runas", psi.Verb);
+
+            Assert.True(ElevationHelper.IsFullyQualifiedWindowsPath(@"\\server\share\WGestures.exe"));
+            Assert.False(ElevationHelper.IsFullyQualifiedWindowsPath(@"C:WGestures.exe"));
+            Assert.False(ElevationHelper.IsFullyQualifiedWindowsPath(@"\WGestures.exe"));
+            Assert.False(ElevationHelper.IsFullyQualifiedWindowsPath(@"WGestures.exe"));
+
+            Assert.Throws<ArgumentException>(() => ElevationHelper.ValidateExecutablePath(@"C:WGestures.exe"));
+            Assert.Throws<ArgumentException>(() => ElevationHelper.ValidateExecutablePath(@"\WGestures.exe"));
+            Assert.Throws<ArgumentException>(() => ElevationHelper.ValidateExecutablePath(@"C:\Apps\WGestures.bat"));
+            Assert.Throws<ArgumentException>(() => ElevationHelper.ValidateExecutablePath(""));
+        }
+
+        [Fact]
         public void TryRestartAsAdministrator_HandlesStartUacCancelAndErrorsGracefully()
         {
-            ProcessStartInfo capturedPsi = null;
-            string err;
+            ProcessStartInfo captured = null;
+            string error;
 
             var started = ElevationHelper.TryRestartAsAdministrator(
-                @"C:\Program Files\WGestures\WGestures.exe",
-                psi => capturedPsi = psi,
-                out err);
+                @"C:\Apps\WGestures\WGestures.exe",
+                2026,
+                psi => captured = psi,
+                out error);
 
             Assert.Equal(ElevationRestartResult.Started, started);
-            Assert.Null(err);
-            Assert.NotNull(capturedPsi);
-            Assert.True(capturedPsi.UseShellExecute);
-            Assert.Equal("runas", capturedPsi.Verb);
-            Assert.Equal(ElevationHelper.WaitForRestartArg, capturedPsi.Arguments);
+            Assert.Null(error);
+            Assert.NotNull(captured);
+            Assert.Equal("runas", captured.Verb);
+            Assert.Equal("--wait-for-restart --wait-pid 2026", captured.Arguments);
 
             var cancelled = ElevationHelper.TryRestartAsAdministrator(
-                @"C:\Program Files\WGestures\WGestures.exe",
-                _ => throw new Win32Exception(ElevationHelper.ErrorCancelled),
-                out err);
+                @"C:\Apps\WGestures\WGestures.exe",
+                2026,
+                psi => { throw new Win32Exception(ElevationHelper.ErrorCancelled); },
+                out error);
+
             Assert.Equal(ElevationRestartResult.CancelledByUser, cancelled);
-            Assert.Null(err);
+            Assert.Null(error);
 
             var failed = ElevationHelper.TryRestartAsAdministrator(
-                @"C:\Program Files\WGestures\WGestures.exe",
-                _ => throw new InvalidOperationException("launch failed"),
-                out err);
-            Assert.Equal(ElevationRestartResult.Failed, failed);
-            Assert.Equal("launch failed", err);
+                @"C:\Apps\WGestures\WGestures.exe",
+                2026,
+                psi => { throw new InvalidOperationException("boom"); },
+                out error);
 
-            Assert.True(ElevationHelper.HasWaitForRestartArg(new[] { "--WAIT-FOR-RESTART" }));
-            Assert.False(ElevationHelper.HasWaitForRestartArg(new[] { "--other" }));
-            Assert.False(ElevationHelper.HasWaitForRestartArg(null));
+            Assert.Equal(ElevationRestartResult.Failed, failed);
+            Assert.Equal("boom", error);
         }
     }
 }

@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Transactional ZIP backup/restore with full snapshot replacement and runtime re-apply.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Configuration;
@@ -128,7 +131,7 @@ namespace WGestures.App.Gui.Windows
         {
             get
             {
-                var config = _config.Get<bool>(ConfigKeys.AutoStart);
+                var config = _config.Get<bool>(ConfigKeys.AutoStart, true);
                 return config;
             }
             set
@@ -137,17 +140,8 @@ namespace WGestures.App.Gui.Windows
 
                 try
                 {
-                    if (value)
-                    {
-                        if (!ElevationHelper.IsElevatedAutoStartRegistered())
-                        {
-                            AutoStarter.Register(Constants.Identifier, Application.ExecutablePath);
-                        }
-                    }
-                    else
-                    {
-                        AutoStarter.Unregister(Constants.Identifier);
-                    }
+                    if (value) AutoStarter.Register(Constants.Identifier, Application.ExecutablePath);
+                    else AutoStarter.Unregister(Constants.Identifier);
 
                     _config.Set(ConfigKeys.AutoStart, value);
                 }
@@ -167,7 +161,7 @@ namespace WGestures.App.Gui.Windows
         /// </summary>
         public bool AutoCheckForUpdate
         {
-            get { return _config.Get<bool>(ConfigKeys.AutoCheckForUpdate); }
+            get { return _config.Get<bool>(ConfigKeys.AutoCheckForUpdate, false); }
             set
             {
                 if (value == AutoCheckForUpdate) return;
@@ -455,6 +449,8 @@ namespace WGestures.App.Gui.Windows
 
         internal ZipRestoreResult RestoreFromZipBackup(string zipFilePath)
         {
+            var dictConfig = _config as WGestures.Common.Config.AbstractDictConfig;
+            var previousConfigSnapshot = dictConfig != null ? dictConfig.CloneEntries() : null;
             var result = ConfigBackupService.RestoreFromZipBackup(
                 zipFilePath,
                 AppSettings.ConfigFilePath,
@@ -462,15 +458,75 @@ namespace WGestures.App.Gui.Windows
                 AppSettings.ConfigFileVersion,
                 AppSettings.GesturesFileVersion);
 
-            _config.Import(result.Config);
-            ReApplyConfig();
-            _config.Save();
+            try
+            {
+                if (dictConfig != null)
+                {
+                    dictConfig.ReplaceWith(result.Config);
+                }
+                else
+                {
+                    _config.Import(result.Config);
+                }
 
-            _intentStore.Import(result.IntentStore, replace: true);
-            _intentStore.Save();
-            OnPropertyChanged("IntentStore");
+                ReApplyConfig(forceSyncAutoStart: true);
+                _config.Save();
 
-            return result;
+                _intentStore.Import(result.IntentStore, replace: true);
+                _intentStore.Save();
+                OnPropertyChanged("IntentStore");
+
+                return result;
+            }
+            catch (Exception ex)
+            {
+                var rollbackSucceeded = true;
+                string rollbackError = null;
+
+                try
+                {
+                    if (dictConfig != null && previousConfigSnapshot != null)
+                    {
+                        dictConfig.RestoreEntries(previousConfigSnapshot);
+                    }
+                    ReApplyConfig(forceSyncAutoStart: true);
+                }
+                catch (Exception memEx)
+                {
+                    rollbackSucceeded = false;
+                    rollbackError = "内存回滚失败: " + memEx.Message;
+                }
+
+                string diskRollbackError;
+                if (!ConfigBackupService.TryRollbackFiles(
+                    AppSettings.ConfigFilePath,
+                    result.PreviousConfigBackupPath,
+                    AppSettings.GesturesFilePath,
+                    result.PreviousGesturesBackupPath,
+                    out diskRollbackError))
+                {
+                    rollbackSucceeded = false;
+                    rollbackError = string.IsNullOrEmpty(rollbackError)
+                        ? diskRollbackError
+                        : rollbackError + "; " + diskRollbackError;
+                }
+
+                var detail = ex.Message;
+                if (!rollbackSucceeded && !string.IsNullOrEmpty(rollbackError))
+                {
+                    detail += "；回滚失败：" + rollbackError;
+                }
+
+                throw new ZipRestoreException(
+                    "apply",
+                    detail,
+                    diskModified: true,
+                    rollbackAttempted: true,
+                    rollbackSucceeded: rollbackSucceeded,
+                    previousConfigBackupPath: result.PreviousConfigBackupPath,
+                    previousGesturesBackupPath: result.PreviousGesturesBackupPath,
+                    innerException: ex);
+            }
         }
 
         internal void RestoreDefaultGestures()
@@ -485,7 +541,7 @@ namespace WGestures.App.Gui.Windows
             if (importConfig)
             {
                 _config.Import(configAndGestures.Config);
-                ReApplyConfig();
+                ReApplyConfig(forceSyncAutoStart: true);
             }
 
             if (importGestures)
@@ -496,33 +552,55 @@ namespace WGestures.App.Gui.Windows
 
         }
 
-        private void ReApplyConfig()
+        private void ReApplyConfig(bool forceSyncAutoStart = false)
         {
-            AutoStart = _config.Get<bool>(ConfigKeys.AutoStart, AutoStart);
-            AutoCheckForUpdate = _config.Get<bool>(ConfigKeys.AutoCheckForUpdate, AutoCheckForUpdate);
-            
-            //PathTrackerGestureButton = _config.Get<int>(ConfigKeys.PathTrackerGestureButton);
-            PathTrackerInitialValidMove = _config.Get<int>(ConfigKeys.PathTrackerInitialValidMove, PathTrackerInitialValidMove);
-            PathTrackerInitialStayTimeout = _config.Get<bool>(ConfigKeys.PathTrackerInitialStayTimeout, PathTrackerInitialStayTimeout);
-            PathTrackerInitalStayTimeoutMillis = _config.Get<int>(ConfigKeys.PathTrackerInitialStayTimoutMillis, PathTrackerInitalStayTimeoutMillis);
-            PathTrackerPreferCursorWindow = _config.Get<bool>(ConfigKeys.PathTrackerPreferCursorWindow, PathTrackerPreferCursorWindow);
+            var targetAutoStart = _config.Get<bool>(ConfigKeys.AutoStart, true);
+            if (forceSyncAutoStart)
+            {
+                try
+                {
+                    if (targetAutoStart) AutoStarter.Register(Constants.Identifier, Application.ExecutablePath);
+                    else AutoStarter.Unregister(Constants.Identifier);
+                }
+                catch (Exception)
+                {
+#if DEBUG
+                    throw;
+#endif
+                }
+                OnPropertyChanged("AutoStart");
+            }
+            else
+            {
+                AutoStart = targetAutoStart;
+            }
 
-            PathTrackerDisableInFullScreen = _config.Get<bool>(ConfigKeys.PathTrackerDisableInFullScreen, PathTrackerDisableInFullScreen);
+            AutoCheckForUpdate = _config.Get<bool>(ConfigKeys.AutoCheckForUpdate, false);
 
-            PathTrackerStayTimeout = _config.Get<bool>(ConfigKeys.PathTrackerStayTimeout, PathTrackerStayTimeout);
-            PathTrackerStayTimeoutMillis = _config.Get<int>(ConfigKeys.PathTrackerStayTimeoutMillis, PathTrackerStayTimeoutMillis);
+            PathTrackerTriggerButton = (GestureTriggerButton)_config.Get(ConfigKeys.PathTrackerTriggerButton, (int)GestureTriggerButton.Right);
+            PathTrackerEnableWinKeyGesturing = _config.Get<bool>(ConfigKeys.EnableWindowsKeyGesturing, false);
 
-            GestureViewShowPath = _config.Get<bool>(ConfigKeys.GestureViewShowPath, GestureViewShowPath);
-            GestureViewShowCommandName = _config.Get<bool>(ConfigKeys.GestureViewShowCommandName, GestureViewShowCommandName);
-            GestureViewFadeOut = _config.Get<bool>(ConfigKeys.GestureViewFadeOut, GestureViewFadeOut);
+            PathTrackerInitialValidMove = _config.Get<int>(ConfigKeys.PathTrackerInitialValidMove, 4);
+            PathTrackerInitialStayTimeout = _config.Get<bool>(ConfigKeys.PathTrackerInitialStayTimeout, true);
+            PathTrackerInitalStayTimeoutMillis = _config.Get<int>(ConfigKeys.PathTrackerInitialStayTimoutMillis, 150);
+            PathTrackerPreferCursorWindow = _config.Get<bool>(ConfigKeys.PathTrackerPreferCursorWindow, false);
+
+            PathTrackerDisableInFullScreen = _config.Get<bool>(ConfigKeys.PathTrackerDisableInFullScreen, true);
+
+            PathTrackerStayTimeout = _config.Get<bool>(ConfigKeys.PathTrackerStayTimeout, true);
+            PathTrackerStayTimeoutMillis = _config.Get<int>(ConfigKeys.PathTrackerStayTimeoutMillis, 500);
+
+            GestureViewShowPath = _config.Get<bool>(ConfigKeys.GestureViewShowPath, true);
+            GestureViewShowCommandName = _config.Get<bool>(ConfigKeys.GestureViewShowCommandName, true);
+            GestureViewFadeOut = _config.Get<bool>(ConfigKeys.GestureViewFadeOut, true);
             GestureViewMainPathColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewMainPathColor, GestureViewMainPathColor.ToArgb()));
             GestureViewAlternativePathColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewAlternativePathColor, GestureViewAlternativePathColor.ToArgb()));
             GestureViewMiddleBtnMainColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewMiddleBtnMainColor, GestureViewMiddleBtnMainColor.ToArgb()));
             GestureVieXBtnMainColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewXBtnPathColor, GestureVieXBtnMainColor.ToArgb()));
 
-            GestureParserEnableHotCorners = _config.Get(ConfigKeys.GestureParserEnableHotCorners, _parser.EnableHotCorners);
-            GestureParserEnableRubEdges = _config.Get(ConfigKeys.GestureParserEnableRubEdges, _parser.EnableRubEdge);
-            GestureParserEnable8DirGesture = _config.Get(ConfigKeys.GestureParserEnable8DirGesture, _parser.Enable8DirGesture);
+            GestureParserEnableHotCorners = _config.Get(ConfigKeys.GestureParserEnableHotCorners, true);
+            GestureParserEnableRubEdges = _config.Get(ConfigKeys.GestureParserEnableRubEdges, true);
+            GestureParserEnable8DirGesture = _config.Get(ConfigKeys.GestureParserEnable8DirGesture, true);
 
         }
 

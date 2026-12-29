@@ -1,10 +1,14 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Added whitelist SerializationBinder for safe JSON deserialization.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Serialization;
 using WGestures.Core.Commands;
 
 //using Newtonsoft.Json;
@@ -72,6 +76,10 @@ namespace WGestures.Core.Persistence.Impl
 
                     }*/
                     var result = ser.Deserialize<SerializeWrapper>(jsonReader);
+                    if (result == null || result.Global == null || result.Apps == null)
+                    {
+                        throw new InvalidDataException("Invalid gestures.wg2 content: missing required root objects.");
+                    }
 
                     FileVersion = result.FileVersion;
                     GlobalApp = result.Global;
@@ -199,6 +207,7 @@ namespace WGestures.Core.Persistence.Impl
         {
             ser.Formatting = Formatting.None;
             ser.TypeNameHandling = TypeNameHandling.Auto;
+            ser.SerializationBinder = WGesturesSerializationBinder.Instance;
 
             if (FileVersion.Equals("1"))
             {
@@ -208,6 +217,76 @@ namespace WGestures.Core.Persistence.Impl
             {
                 ser.Converters.Add(new GestureIntentConverter());
 
+            }
+        }
+
+        internal sealed class WGesturesSerializationBinder : ISerializationBinder
+        {
+            public static readonly WGesturesSerializationBinder Instance = new WGesturesSerializationBinder();
+
+            private static readonly DefaultSerializationBinder DefaultBinder = new DefaultSerializationBinder();
+
+            private static readonly HashSet<string> AllowedCoreTypes = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "WGestures.Core.Commands.AbstractCommand",
+                "WGestures.Core.Commands.Impl.ChangeAudioVolumeCommand",
+                "WGestures.Core.Commands.Impl.CmdCommand",
+                "WGestures.Core.Commands.Impl.DoNothingCommand",
+                "WGestures.Core.Commands.Impl.GotoUrlCommand",
+                "WGestures.Core.Commands.Impl.HotKeyCommand",
+                "WGestures.Core.Commands.Impl.OpenFileCommand",
+                "WGestures.Core.Commands.Impl.PauseWGesturesCommand",
+                "WGestures.Core.Commands.Impl.ScriptCommand",
+                "WGestures.Core.Commands.Impl.SendTextCommand",
+                "WGestures.Core.Commands.Impl.TaskSwitcherCommand",
+                "WGestures.Core.Commands.Impl.WebSearchCommand",
+                "WGestures.Core.Commands.Impl.WindowControlCommand",
+                "WGestures.Core.AbstractApp",
+                "WGestures.Core.ExeApp",
+                "WGestures.Core.GlobalApp",
+                "WGestures.Core.Gesture",
+                "WGestures.Core.GestureIntent",
+                "WGestures.Core.GestureIntentDict"
+            };
+
+            private static readonly HashSet<string> AllowedAppTypes = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "WGestures.App.Gui.Model.OrderableExeApp",
+                "WGestures.App.Gui.Model.OrderableIntent"
+            };
+
+            public Type BindToType(string assemblyName, string typeName)
+            {
+                if (string.IsNullOrWhiteSpace(typeName) || typeName.IndexOf('[') >= 0 || typeName.IndexOf(']') >= 0)
+                {
+                    throw new JsonSerializationException("Disallowed or malformed type name in gestures file: " + (typeName ?? "<null>"));
+                }
+
+                var simpleAssembly = ExtractSimpleAssemblyName(assemblyName);
+                var isAllowed =
+                    (string.Equals(simpleAssembly, "WGestures.Core", StringComparison.OrdinalIgnoreCase) && AllowedCoreTypes.Contains(typeName)) ||
+                    ((string.Equals(simpleAssembly, "WGestures", StringComparison.OrdinalIgnoreCase) ||
+                      string.Equals(simpleAssembly, "WGestures.App", StringComparison.OrdinalIgnoreCase)) && AllowedAppTypes.Contains(typeName));
+
+                if (!isAllowed)
+                {
+                    throw new JsonSerializationException(
+                        string.Format("Disallowed type '{0}, {1}' in gestures file.", typeName, assemblyName ?? "<null>"));
+                }
+
+                return DefaultBinder.BindToType(assemblyName, typeName);
+            }
+
+            public void BindToName(Type serializedType, out string assemblyName, out string typeName)
+            {
+                DefaultBinder.BindToName(serializedType, out assemblyName, out typeName);
+            }
+
+            private static string ExtractSimpleAssemblyName(string assemblyName)
+            {
+                if (string.IsNullOrWhiteSpace(assemblyName)) return string.Empty;
+                var commaIndex = assemblyName.IndexOf(',');
+                return (commaIndex >= 0 ? assemblyName.Substring(0, commaIndex) : assemblyName).Trim();
             }
         }
 

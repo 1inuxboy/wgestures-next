@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Per-Monitor V2 DPI threshold scaling for multi-monitor setups.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime;

@@ -125,5 +125,44 @@ namespace WGestures.Tests
             Assert.InRange(secondaryPos.X, 0f, 1920f - 200f);
             Assert.InRange(secondaryPos.Y, 0f, 1040f - 60f);
         }
+
+        [Fact]
+        public void ScreenEdgeDetector_CalculateDistToEdge_UsesLocalHeightForVerticallyStackedMonitors()
+        {
+            // Secondary monitor stacked below primary (Y = 1440..2520, Height = 1080)
+            var lowerMonitor = new Rectangle(0, 1440, 1920, 1080);
+            // Cursor 30px above bottom edge in screen-local coordinates (local Y = 1050)
+            var localNearBottom = new Point(500, 1050);
+            Assert.Equal(30, EdgeInteractDetector.CalculateDistToEdge(
+                WGestures.Core.ScreenEdge.Bottom,
+                localNearBottom,
+                lowerMonitor));
+
+            // Secondary monitor stacked above primary (Y = -1080..0, Height = 1080)
+            var upperMonitor = new Rectangle(0, -1080, 1920, 1080);
+            Assert.Equal(30, EdgeInteractDetector.CalculateDistToEdge(
+                WGestures.Core.ScreenEdge.Bottom,
+                localNearBottom,
+                upperMonitor));
+
+            Assert.Equal(20, EdgeInteractDetector.CalculateDistToEdge(WGestures.Core.ScreenEdge.Left, new Point(20, 500), lowerMonitor));
+            Assert.Equal(25, EdgeInteractDetector.CalculateDistToEdge(WGestures.Core.ScreenEdge.Right, new Point(1895, 500), lowerMonitor));
+            Assert.Equal(15, EdgeInteractDetector.CalculateDistToEdge(WGestures.Core.ScreenEdge.Top, new Point(500, 15), lowerMonitor));
+        }
+
+        [Fact]
+        public void DiBitmap_DisposeIsIdempotentAndZeroesHandle()
+        {
+            var bmp = new DiBitmap(new Size(16, 16));
+            Assert.NotEqual(IntPtr.Zero, bmp.HBitmap);
+
+            bmp.Dispose();
+            Assert.Equal(IntPtr.Zero, bmp.HBitmap);
+
+            // Second Dispose and EndDraw after Dispose must be safe no-ops
+            bmp.Dispose();
+            bmp.EndDraw();
+            Assert.Equal(IntPtr.Zero, bmp.HBitmap);
+        }
     }
 }

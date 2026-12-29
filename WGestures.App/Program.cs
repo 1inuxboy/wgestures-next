@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Fail-safe config recovery, restart handoff, UIPI hint, and tray pause/elevation actions.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Collections.Generic;
 using System.Configuration;
 using System.Diagnostics;
@@ -42,17 +45,41 @@ namespace WGestures.App
         static TimedPauseController timedPauseController;
         static ElevatedWindowHintCoordinator elevatedWindowHintCoordinator;
         static SynchronizationContext uiSyncContext;
+        static volatile bool isExiting;
+        static readonly object ipcSync = new object();
+        static System.IO.Pipes.NamedPipeServerStream activeIpcServer;
+        static volatile bool ipcStopping;
         
         //for adding hotkey
         static MenuItem menuItem_pause;
-        static MenuItem menuItem_elevatedAutoStart;
 
         [STAThread]
         static void Main(string[] args)
         {
             Debug.Listeners.Add(new DetailedConsoleListener());
 
-            if (IsDuplicateInstance(ElevationHelper.HasWaitForRestartArg(args)))
+            int waitPid;
+            var hasWaitPid = ElevationHelper.TryGetWaitPidArg(args, out waitPid);
+            var isRestartHandoff = hasWaitPid || ElevationHelper.HasWaitForRestartArg(args);
+
+            if (isRestartHandoff)
+            {
+                if (hasWaitPid)
+                {
+                    ElevationHelper.WaitForProcessExit(waitPid, ElevationHelper.DefaultRestartWaitTimeoutMs);
+                }
+
+                if (IsDuplicateInstance(waitForRelease: true))
+                {
+                    MessageBox.Show(
+                        "等待旧的 WGestures 实例退出超时，请先关闭旧实例后重试。",
+                        Application.ProductName,
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            else if (IsDuplicateInstance(waitForRelease: false))
             {
                 //让主实例打开`设置`
                 PostIpcCmd("ShowSettings");
@@ -102,14 +129,28 @@ namespace WGestures.App
         {
             //todo: impl a set of IPC APIs to perform some cmds. eg.Pause/Resume, Quit...
             //todo: Temporay IPC mechanism.
+            ipcStopping = false;
             var synCtx = new WindowsFormsSynchronizationContext();//note: won't work with `SynchronizationContext.Current`
             var pipeThread = new Thread(() =>
             {
-                while (true)
+                while (!ipcStopping)
                 {
-                    using (var server = new System.IO.Pipes.NamedPipeServerStream("WGestures_IPC_API"))
+                    System.IO.Pipes.NamedPipeServerStream server = null;
+                    try
                     {
+                        server = new System.IO.Pipes.NamedPipeServerStream("WGestures_IPC_API");
+                        lock (ipcSync)
+                        {
+                            if (ipcStopping)
+                            {
+                                server.Dispose();
+                                return;
+                            }
+                            activeIpcServer = server;
+                        }
+
                         server.WaitForConnection();
+                        if (ipcStopping) break;
 
                         Debug.WriteLine("Clien Connected");
                         using (var reader = new StreamReader(server))
@@ -117,14 +158,43 @@ namespace WGestures.App
                             var cmd = reader.ReadLine();
                             Debug.WriteLine("Pipe CMD=" + cmd);
 
-                            if (cmd == "ShowSettings")
+                            if (cmd == "ShowSettings" && !isExiting)
                             {
                                 synCtx.Post((s) =>
                                 {
+                                    if (isExiting) return;
                                     Debug.WriteLine("Thread=" + Thread.CurrentThread.ManagedThreadId);
                                     ShowSettings();
                                 }, null);
                             }
+                        }
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        if (ipcStopping) break;
+                    }
+                    catch (IOException)
+                    {
+                        if (ipcStopping) break;
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("IPC pipe error: " + ex.Message);
+                        if (ipcStopping) break;
+                        Thread.Sleep(200);
+                    }
+                    finally
+                    {
+                        lock (ipcSync)
+                        {
+                            if (ReferenceEquals(activeIpcServer, server))
+                            {
+                                activeIpcServer = null;
+                            }
+                        }
+                        if (server != null)
+                        {
+                            try { server.Dispose(); } catch { }
                         }
                     }
                 }
@@ -132,15 +202,42 @@ namespace WGestures.App
             pipeThread.Start();
         }
 
-        static void PostIpcCmd(string cmd)
+        static void StopIpcPipe()
         {
-            using (var pipeClient = new System.IO.Pipes.NamedPipeClientStream("WGestures_IPC_API"))
+            ipcStopping = true;
+            System.IO.Pipes.NamedPipeServerStream serverToClose;
+            lock (ipcSync)
             {
-                pipeClient.Connect();
-                using (var writer = new StreamWriter(pipeClient) { AutoFlush = true })
+                serverToClose = activeIpcServer;
+                activeIpcServer = null;
+            }
+
+            if (serverToClose != null)
+            {
+                try { serverToClose.Dispose(); } catch { }
+            }
+        }
+
+        static void PostIpcCmd(string cmd, int timeoutMs = 2000)
+        {
+            try
+            {
+                using (var pipeClient = new System.IO.Pipes.NamedPipeClientStream(".", "WGestures_IPC_API", System.IO.Pipes.PipeDirection.Out))
                 {
-                    writer.WriteLine(cmd);
+                    pipeClient.Connect(timeoutMs);
+                    using (var writer = new StreamWriter(pipeClient) { AutoFlush = true })
+                    {
+                        writer.WriteLine(cmd);
+                    }
                 }
+            }
+            catch (TimeoutException)
+            {
+                Debug.WriteLine("PostIpcCmd timed out: " + cmd);
+            }
+            catch (IOException ex)
+            {
+                Debug.WriteLine("PostIpcCmd IO error: " + ex.Message);
             }
         }
 
@@ -261,13 +358,27 @@ namespace WGestures.App
             var defaultConfigPath = Path.Combine(exeDir, "defaults", "config.plist");
             var defaultGesturesPath = Path.Combine(exeDir, "defaults", "gestures.wg2");
 
-            var loadResult = ConfigBackupService.LoadFailSafeConfigs(
-                AppSettings.ConfigFilePath,
-                AppSettings.GesturesFilePath,
-                defaultConfigPath,
-                defaultGesturesPath,
-                AppSettings.ConfigFileVersion,
-                AppSettings.GesturesFileVersion);
+            FailSafeLoadResult loadResult;
+            try
+            {
+                loadResult = ConfigBackupService.LoadFailSafeConfigs(
+                    AppSettings.ConfigFilePath,
+                    AppSettings.GesturesFilePath,
+                    defaultConfigPath,
+                    defaultGesturesPath,
+                    AppSettings.ConfigFileVersion,
+                    AppSettings.GesturesFileVersion);
+            }
+            catch (ConfigAccessException ex)
+            {
+                MessageBox.Show(
+                    ex.Message + "\n\n请关闭占用该文件的程序或检查目录读写权限后重新启动 WGestures。",
+                    Application.ProductName + " - 无法访问配置文件",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                Environment.Exit(1);
+                return;
+            }
 
             config = loadResult.Config;
             intentStore = loadResult.IntentStore;
@@ -336,6 +447,7 @@ namespace WGestures.App
             elevatedWindowHintCoordinator = new ElevatedWindowHintCoordinator(
                 ElevationHelper.IsCurrentProcessElevated,
                 () => config == null || config.Get(ConfigKeys.ShowElevatedWindowHint, true),
+                () => !isExiting && trayIcon != null && trayIcon.Visible,
                 pid => pid != 0 ? ElevationHelper.IsProcessElevated(pid) : ElevationHelper.IsForegroundWindowElevated(),
                 ShowElevatedWindowHintBalloon);
             pathTracker.PathStart += PathTracker_PathStartForElevationHint;
@@ -488,13 +600,42 @@ namespace WGestures.App
             TogglePause();
         }
 
-        static void menuItem_restart_Click(object sender, EventArgs eventArgs)
+        static void PrepareForRestartExit()
         {
-            gestureParser.Stop();
+            isExiting = true;
+            StopIpcPipe();
+            try { if (gestureParser != null) gestureParser.Stop(); } catch { }
+            try { if (hotkeyMgr != null) hotkeyMgr.Dispose(); } catch { }
+            try
+            {
+                if (trayIcon != null)
+                {
+                    trayIcon.Visible = false;
+                    trayIcon.Dispose();
+                    trayIcon = null;
+                }
+            }
+            catch { }
             ReleaseSingleInstanceMutex();
             Application.ExitThread();
-            trayIcon.Dispose();
-            Process.Start(Application.ExecutablePath, ElevationHelper.WaitForRestartArg);
+        }
+
+        static void menuItem_restart_Click(object sender, EventArgs eventArgs)
+        {
+            try
+            {
+                var args = ElevationHelper.BuildWaitForRestartArguments(Process.GetCurrentProcess().Id);
+                Process.Start(Application.ExecutablePath, args);
+                PrepareForRestartExit();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "重新启动失败：" + ex.Message,
+                    Application.ProductName,
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
         }
 
         static void menuItem_restartAsAdmin_Click(object sender, EventArgs eventArgs)
@@ -505,13 +646,13 @@ namespace WGestures.App
         static void RestartAsAdministrator()
         {
             string errorMessage;
-            var result = ElevationHelper.TryRestartAsAdministrator(Application.ExecutablePath, out errorMessage);
+            var result = ElevationHelper.TryRestartAsAdministrator(
+                Application.ExecutablePath,
+                Process.GetCurrentProcess().Id,
+                out errorMessage);
             if (result == ElevationRestartResult.Started)
             {
-                ReleaseSingleInstanceMutex();
-                gestureParser.Stop();
-                Application.ExitThread();
-                if (trayIcon != null) trayIcon.Dispose();
+                PrepareForRestartExit();
                 return;
             }
 
@@ -525,92 +666,71 @@ namespace WGestures.App
             }
         }
 
-        static void menuItem_elevatedAutoStart_Click(object sender, EventArgs eventArgs)
-        {
-            if (!ElevationHelper.IsCurrentProcessElevated())
-            {
-                var choice = MessageBox.Show(
-                    "配置「高权限开机自启（计划任务）」需要管理员权限。\n\n是否现在以管理员身份重启 WGestures？",
-                    Application.ProductName,
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Information);
-                if (choice == DialogResult.Yes)
-                {
-                    RestartAsAdministrator();
-                }
-                return;
-            }
-
-            var currentlyRegistered = ElevationHelper.IsElevatedAutoStartRegistered();
-            string errorMessage;
-            if (currentlyRegistered)
-            {
-                if (ElevationHelper.UnregisterElevatedAutoStart(out errorMessage))
-                {
-                    if (menuItem_elevatedAutoStart != null) menuItem_elevatedAutoStart.Checked = false;
-                    if (trayIcon != null && trayIcon.Visible)
-                    {
-                        trayIcon.ShowBalloonTip(3000, Application.ProductName, "已取消高权限开机自启（计划任务）", ToolTipIcon.Info);
-                    }
-                }
-                else
-                {
-                    MessageBox.Show("取消高权限开机自启失败：" + errorMessage, Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-            }
-            else
-            {
-                if (ElevationHelper.RegisterElevatedAutoStart(Application.ExecutablePath, out errorMessage))
-                {
-                    try { AutoStarter.Unregister(Constants.Identifier); } catch { }
-                    if (menuItem_elevatedAutoStart != null) menuItem_elevatedAutoStart.Checked = true;
-                    if (trayIcon != null && trayIcon.Visible)
-                    {
-                        trayIcon.ShowBalloonTip(4000, Application.ProductName, "已开启高权限开机自启（计划任务，开机免 UAC 弹窗）", ToolTipIcon.Info);
-                    }
-                }
-                else
-                {
-                    MessageBox.Show("开启高权限开机自启失败：" + errorMessage, Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-            }
-        }
-
         static void PathTracker_PathStartForElevationHint(PathEventArgs args)
         {
-            if (elevatedWindowHintCoordinator == null || args == null || args.Context == null) return;
-            elevatedWindowHintCoordinator.TryNotifyIfElevatedTarget(args.Context.ProcId);
+            try
+            {
+                if (isExiting || elevatedWindowHintCoordinator == null || args == null || args.Context == null) return;
+                elevatedWindowHintCoordinator.TryNotifyIfElevatedTarget(args.Context.ProcId);
+            }
+            catch
+            {
+                // Never propagate UI hint errors back to the gesture hook/parser thread.
+            }
         }
 
-        static void ShowElevatedWindowHintBalloon()
+        static bool ShowElevatedWindowHintBalloon()
         {
+            if (isExiting || trayIcon == null || !trayIcon.Visible)
+            {
+                return false;
+            }
+
             Action show = () =>
             {
-                if (trayIcon != null && trayIcon.Visible)
+                try
                 {
-                    trayIcon.ShowBalloonTip(
-                        6000,
-                        Application.ProductName,
-                        ElevationHelper.ElevatedWindowHintMessage,
-                        ToolTipIcon.Info);
+                    if (!isExiting && trayIcon != null && trayIcon.Visible)
+                    {
+                        trayIcon.ShowBalloonTip(
+                            6000,
+                            Application.ProductName,
+                            ElevationHelper.ElevatedWindowHintMessage,
+                            ToolTipIcon.Info);
+                    }
+                }
+                catch
+                {
+                    // Ignore tray/UI disposal races during exit or icon hide.
                 }
             };
 
-            if (uiSyncContext != null && SynchronizationContext.Current != uiSyncContext)
+            try
             {
-                uiSyncContext.Post(_ => show(), null);
+                if (uiSyncContext != null && SynchronizationContext.Current != uiSyncContext)
+                {
+                    uiSyncContext.Post(_ => show(), null);
+                }
+                else
+                {
+                    show();
+                }
+
+                return true;
             }
-            else
+            catch
             {
-                show();
+                return false;
             }
         }
 
         static void menuItem_exit_Click(object sender, EventArgs e)
         {
+            isExiting = true;
+            StopIpcPipe();
             gestureParser.Stop();
             Application.ExitThread();
-            trayIcon.Dispose();
+            if (trayIcon != null) trayIcon.Dispose();
         }
 
 
@@ -703,13 +823,7 @@ namespace WGestures.App
         //用配置信息去同步自启动
         static void SyncAutoStartState()
         {
-            if (ElevationHelper.IsElevatedAutoStartRegistered())
-            {
-                try { AutoStarter.Unregister(Constants.Identifier); } catch { }
-                return;
-            }
-
-            var conf = config.Get<bool>(ConfigKeys.AutoStart);
+            var conf = config.Get<bool>(ConfigKeys.AutoStart, true);
 
             try
             {
@@ -822,12 +936,6 @@ namespace WGestures.App
                 menuItem_elevationEntry.Click += menuItem_restartAsAdmin_Click;
             }
 
-            menuItem_elevatedAutoStart = new MenuItem("高权限开机自启 (计划任务)")
-            {
-                Checked = ElevationHelper.IsElevatedAutoStartRegistered()
-            };
-            menuItem_elevatedAutoStart.Click += menuItem_elevatedAutoStart_Click;
-
             var menuItem_settings = new MenuItem() { Text = "设置" };
             menuItem_settings.Click += menuItem_settings_Click;
 
@@ -846,7 +954,6 @@ namespace WGestures.App
                 new MenuItem("-"),
                 menuItem_restart,
                 menuItem_elevationEntry,
-                menuItem_elevatedAutoStart,
                 new MenuItem("-"),
                 menuItem_settings,
                 menuItem_showQuickStart,
@@ -929,6 +1036,8 @@ namespace WGestures.App
 
         static void Dispose()
         {
+            isExiting = true;
+            StopIpcPipe();
             try
             {
                 foreach (var disposable in componentsToDispose)

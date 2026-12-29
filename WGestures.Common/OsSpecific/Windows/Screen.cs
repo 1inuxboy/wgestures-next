@@ -1,3 +1,5 @@
+// WGestures Next — Modified 2026-12-29: Safe display-change cache invalidation and Per-Monitor DPI fallback helpers.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
 //------------------------------------------------------------------------------
 // <copyright file="Screen.cs" company="Microsoft">
 //     Copyright (c) Microsoft Corporation.  All rights reserved.

@@ -1,3 +1,6 @@
+// WGestures Next — Modified/Added 2026-12-29: Transactional ZIP backup/restore, schema validation, and lock-safe fail-safe loading.
+// Licensed under GNU GPL v2.0 (see LICENSE).
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -11,6 +14,85 @@ using WGestures.Core.Persistence.Impl;
 
 namespace WGestures.App
 {
+    internal sealed class ConfigAccessException : IOException
+    {
+        public string FilePath { get; }
+
+        public ConfigAccessException(string filePath, string message, Exception innerException)
+            : base(message, innerException)
+        {
+            FilePath = filePath;
+        }
+    }
+
+    internal sealed class ZipRestoreException : Exception
+    {
+        public string Phase { get; }
+        public bool DiskModified { get; }
+        public bool RollbackAttempted { get; }
+        public bool RollbackSucceeded { get; }
+        public string PreviousConfigBackupPath { get; }
+        public string PreviousGesturesBackupPath { get; }
+
+        public ZipRestoreException(
+            string phase,
+            string message,
+            bool diskModified,
+            bool rollbackAttempted,
+            bool rollbackSucceeded,
+            string previousConfigBackupPath,
+            string previousGesturesBackupPath,
+            Exception innerException = null)
+            : base(message, innerException)
+        {
+            Phase = phase;
+            DiskModified = diskModified;
+            RollbackAttempted = rollbackAttempted;
+            RollbackSucceeded = rollbackSucceeded;
+            PreviousConfigBackupPath = previousConfigBackupPath;
+            PreviousGesturesBackupPath = previousGesturesBackupPath;
+        }
+
+        public string FormatUserMessage()
+        {
+            var sb = new StringBuilder();
+            if (string.Equals(Phase, "refresh", StringComparison.Ordinal))
+            {
+                sb.AppendLine("配置已成功恢复，但界面刷新时发生异常，请关闭并重新打开设置窗口。");
+            }
+            else if (!DiskModified)
+            {
+                sb.AppendLine("从备份恢复失败，原配置未被修改。");
+            }
+            else if (RollbackAttempted && RollbackSucceeded)
+            {
+                sb.AppendLine("从备份恢复失败，已自动回滚到恢复前的配置。");
+            }
+            else
+            {
+                sb.AppendLine("从备份恢复失败，且自动回滚未完全成功，请检查下方自动备份文件并手动还原。");
+            }
+
+            sb.AppendLine("原因：" + Message);
+
+            if (!string.IsNullOrEmpty(PreviousConfigBackupPath) || !string.IsNullOrEmpty(PreviousGesturesBackupPath))
+            {
+                sb.AppendLine();
+                sb.AppendLine("恢复前已自动备份原配置：");
+                if (!string.IsNullOrEmpty(PreviousConfigBackupPath))
+                {
+                    sb.AppendLine("• " + PreviousConfigBackupPath);
+                }
+                if (!string.IsNullOrEmpty(PreviousGesturesBackupPath))
+                {
+                    sb.AppendLine("• " + PreviousGesturesBackupPath);
+                }
+            }
+
+            return sb.ToString().TrimEnd();
+        }
+    }
+
     internal sealed class ConfigRecoveryRecord
     {
         public string OriginalPath { get; }
@@ -64,16 +146,53 @@ namespace WGestures.App
     }
 
     /// <summary>
-    /// 负责配置文件损坏前安全归档备份，以及 user-data 的标准 ZIP 导出与校验恢复。
+    /// 负责配置文件损坏前安全归档备份，以及 user-data 的标准 ZIP 导出与事务化校验恢复。
     /// </summary>
     internal static class ConfigBackupService
     {
         public const string ConfigFileName = "config.plist";
         public const string GesturesFileName = "gestures.wg2";
         public const string BackupTimestampFormat = "yyyyMMdd-HHmmss";
+        public const long MaxExtractedEntryBytes = 10L * 1024 * 1024; // 10 MB per file
+
+        private const int HResultFileExists = unchecked((int)0x80070050);
+        private const int HResultAlreadyExists = unchecked((int)0x800700B7);
+        private const int HResultSharingViolation = unchecked((int)0x80070020);
+        private const int HResultLockViolation = unchecked((int)0x80070021);
+        private const int HResultAccessDenied = unchecked((int)0x80070005);
+
+        private static readonly string[] BoolConfigKeys =
+        {
+            ConfigKeys.AutoStart,
+            ConfigKeys.AutoCheckForUpdate,
+            ConfigKeys.IsFirstRun,
+            ConfigKeys.Is360EverDected,
+            ConfigKeys.TrayIconVisible,
+            ConfigKeys.PathTrackerStayTimeout,
+            ConfigKeys.PathTrackerInitialStayTimeout,
+            ConfigKeys.PathTrackerPreferCursorWindow,
+            ConfigKeys.PathTrackerDisableInFullScreen,
+            ConfigKeys.GestureViewShowPath,
+            ConfigKeys.GestureViewShowCommandName,
+            ConfigKeys.GestureViewFadeOut,
+            ConfigKeys.GestureParserEnableHotCorners,
+            ConfigKeys.GestureParserEnable8DirGesture,
+            ConfigKeys.GestureParserEnableRubEdges,
+            ConfigKeys.EnableWindowsKeyGesturing,
+            ConfigKeys.ShowElevatedWindowHint
+        };
+
+        private static readonly string[] ColorConfigKeys =
+        {
+            ConfigKeys.GestureViewMainPathColor,
+            ConfigKeys.GestureViewMiddleBtnMainColor,
+            ConfigKeys.GestureViewAlternativePathColor,
+            ConfigKeys.GestureViewXBtnPathColor
+        };
 
         /// <summary>
         /// 将指定文件安全归档备份为 &lt;原文件名&gt;.bak.&lt;yyyyMMdd-HHmmss&gt;，不会覆盖已有备份。
+        /// 仅在目标重名冲突时递增后缀重试，其他 I/O 异常直接上抛。
         /// </summary>
         public static string BackupCorruptedFile(string filePath, DateTime? timestamp = null)
         {
@@ -87,21 +206,28 @@ namespace WGestures.App
             var stamp = (timestamp ?? DateTime.Now).ToString(BackupTimestampFormat, CultureInfo.InvariantCulture);
             var baseBackupPath = Path.Combine(directory ?? string.Empty, fileName + ".bak." + stamp);
 
-            var backupPath = baseBackupPath;
-            var suffix = 1;
-            while (File.Exists(backupPath))
+            for (var suffix = 0; suffix < 10000; suffix++)
             {
-                backupPath = baseBackupPath + "." + suffix.ToString(CultureInfo.InvariantCulture);
-                suffix++;
+                var candidate = suffix == 0
+                    ? baseBackupPath
+                    : baseBackupPath + "." + suffix.ToString(CultureInfo.InvariantCulture);
+                try
+                {
+                    File.Copy(filePath, candidate, overwrite: false);
+                    return candidate;
+                }
+                catch (IOException ex) when (IsFileAlreadyExistsException(ex, candidate))
+                {
+                    // Retry with next numeric suffix on name collision only.
+                }
             }
 
-            File.Copy(filePath, backupPath, overwrite: false);
-            return backupPath;
+            throw new IOException("无法为配置文件生成唯一的备份文件名：" + filePath);
         }
 
         /// <summary>
         /// 安全加载 config.plist 与 gestures.wg2。
-        /// 若文件缺失则复制默认文件；若解析异常或版本不兼容，先归档备份原件再写入默认文件。
+        /// 区分文件占用/权限异常（保留原件并抛出 ConfigAccessException）与真正解析/校验损坏（先备份再回退默认）。
         /// </summary>
         public static FailSafeLoadResult LoadFailSafeConfigs(
             string configPath,
@@ -133,6 +259,13 @@ namespace WGestures.App
             {
                 loadedConfig = ValidateAndLoadConfig(configPath, expectedConfigVersion);
             }
+            catch (Exception ex) when (IsFileLockOrPermissionException(ex))
+            {
+                throw new ConfigAccessException(
+                    configPath,
+                    string.Format(CultureInfo.InvariantCulture, "无法访问配置文件 {0}（文件可能被其他程序占用或权限不足），已保留原文件未作修改：{1}", Path.GetFileName(configPath), ex.Message),
+                    ex);
+            }
             catch (Exception ex)
             {
                 Debug.WriteLine("ConfigBackupService: config.plist 加载失败: " + ex);
@@ -146,6 +279,13 @@ namespace WGestures.App
             try
             {
                 loadedStore = ValidateAndLoadGestures(gesturesPath, expectedGesturesVersion);
+            }
+            catch (Exception ex) when (IsFileLockOrPermissionException(ex))
+            {
+                throw new ConfigAccessException(
+                    gesturesPath,
+                    string.Format(CultureInfo.InvariantCulture, "无法访问手势文件 {0}（文件可能被其他程序占用或权限不足），已保留原文件未作修改：{1}", Path.GetFileName(gesturesPath), ex.Message),
+                    ex);
             }
             catch (Exception ex)
             {
@@ -197,6 +337,7 @@ namespace WGestures.App
 
         /// <summary>
         /// 将指定的 config.plist 与 gestures.wg2 打包导出为标准 ZIP 压缩包。
+        /// 禁止导出到活动配置目录内部，覆盖已有文件时使用 File.Replace 避免丢旧包窗口。
         /// </summary>
         public static void ExportZipBackup(string configPath, string gesturesPath, string zipOutputPath)
         {
@@ -215,9 +356,18 @@ namespace WGestures.App
                 throw new ArgumentException("导出路径不能为空。", nameof(zipOutputPath));
             }
 
-            EnsureParentDirectory(zipOutputPath);
+            var fullZipOutput = Path.GetFullPath(zipOutputPath);
+            var configDir = Path.GetDirectoryName(Path.GetFullPath(configPath));
+            var gesturesDir = Path.GetDirectoryName(Path.GetFullPath(gesturesPath));
 
-            var tempZipPath = zipOutputPath + ".tmp." + Guid.NewGuid().ToString("N");
+            if (IsPathInDirectory(fullZipOutput, configDir) || IsPathInDirectory(fullZipOutput, gesturesDir))
+            {
+                throw new InvalidOperationException("不能将备份压缩包直接导出到活动配置目录（user-data）中，请选择其他目录。");
+            }
+
+            EnsureParentDirectory(fullZipOutput);
+
+            var tempZipPath = fullZipOutput + ".tmp." + Guid.NewGuid().ToString("N");
             try
             {
                 using (var fs = new FileStream(tempZipPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -227,12 +377,7 @@ namespace WGestures.App
                     archive.CreateEntryFromFile(gesturesPath, GesturesFileName, CompressionLevel.Optimal);
                 }
 
-                if (File.Exists(zipOutputPath))
-                {
-                    File.Delete(zipOutputPath);
-                }
-
-                File.Move(tempZipPath, zipOutputPath);
+                AtomicReplaceOrMove(tempZipPath, fullZipOutput);
             }
             catch
             {
@@ -242,8 +387,34 @@ namespace WGestures.App
         }
 
         /// <summary>
-        /// 校验并从标准 ZIP 备份文件恢复配置与手势；恢复前自动备份现有配置。
-        /// 若 ZIP 损坏、缺文件或内容不兼容，不会修改现有配置。
+        /// 仅校验 ZIP 备份文件是否合法（不修改任何活动配置文件）。
+        /// </summary>
+        public static void ValidateZipBackup(
+            string zipFilePath,
+            string expectedConfigVersion,
+            string expectedGesturesVersion,
+            long maxEntryBytes = MaxExtractedEntryBytes)
+        {
+            if (string.IsNullOrWhiteSpace(zipFilePath) || !File.Exists(zipFilePath))
+            {
+                throw new FileNotFoundException("未找到指定的备份压缩包。", zipFilePath);
+            }
+
+            var stagingDir = Path.Combine(Path.GetTempPath(), "wgestures_validate_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stagingDir);
+            try
+            {
+                ExtractAndValidateZipToDirectory(zipFilePath, stagingDir, expectedConfigVersion, expectedGesturesVersion, maxEntryBytes);
+            }
+            finally
+            {
+                TryDeleteDirectory(stagingDir);
+            }
+        }
+
+        /// <summary>
+        /// 校验并事务化地从标准 ZIP 备份文件恢复配置与手势；恢复前自动备份现有配置。
+        /// 若替换任一文件失败，自动回滚已替换文件，并在 ZipRestoreException 中精确反馈回滚状态与备份路径。
         /// </summary>
         public static ZipRestoreResult RestoreFromZipBackup(
             string zipFilePath,
@@ -251,7 +422,8 @@ namespace WGestures.App
             string targetGesturesPath,
             string expectedConfigVersion,
             string expectedGesturesVersion,
-            DateTime? timestamp = null)
+            DateTime? timestamp = null,
+            long maxEntryBytes = MaxExtractedEntryBytes)
         {
             if (string.IsNullOrWhiteSpace(zipFilePath) || !File.Exists(zipFilePath))
             {
@@ -261,77 +433,249 @@ namespace WGestures.App
             var stagingDir = Path.Combine(Path.GetTempPath(), "wgestures_restore_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stagingDir);
 
+            string sameVolumeConfigTemp = null;
+            string sameVolumeGesturesTemp = null;
+            string prevConfigBackup = null;
+            string prevGesturesBackup = null;
+            var configReplaced = false;
+            var gesturesReplaced = false;
+
             try
             {
-                var stagedConfigPath = Path.Combine(stagingDir, ConfigFileName);
-                var stagedGesturesPath = Path.Combine(stagingDir, GesturesFileName);
-
+                string stagedConfigPath;
+                string stagedGesturesPath;
                 try
                 {
-                    using (var archive = ZipFile.OpenRead(zipFilePath))
-                    {
-                        var configEntry = FindBackupEntry(archive, ConfigFileName);
-                        var gesturesEntry = FindBackupEntry(archive, GesturesFileName);
-
-                        if (configEntry == null || gesturesEntry == null)
-                        {
-                            throw new InvalidDataException("备份压缩包缺少 config.plist 或 gestures.wg2 文件。");
-                        }
-
-                        configEntry.ExtractToFile(stagedConfigPath, overwrite: true);
-                        gesturesEntry.ExtractToFile(stagedGesturesPath, overwrite: true);
-                    }
-                }
-                catch (InvalidDataException)
-                {
-                    throw;
+                    ExtractAndValidateZipToDirectory(
+                        zipFilePath,
+                        stagingDir,
+                        expectedConfigVersion,
+                        expectedGesturesVersion,
+                        maxEntryBytes,
+                        out stagedConfigPath,
+                        out stagedGesturesPath);
                 }
                 catch (Exception ex)
                 {
-                    throw new InvalidDataException("无法读取备份压缩包，文件可能已损坏。", ex);
+                    throw new ZipRestoreException(
+                        "validation",
+                        ex.Message,
+                        diskModified: false,
+                        rollbackAttempted: false,
+                        rollbackSucceeded: true,
+                        previousConfigBackupPath: null,
+                        previousGesturesBackupPath: null,
+                        innerException: ex);
                 }
-
-                // 严格校验暂存文件中的 config.plist 与 gestures.wg2，全部通过后才动用现网文件
-                try
-                {
-                    ValidateAndLoadConfig(stagedConfigPath, expectedConfigVersion);
-                }
-                catch (Exception ex)
-                {
-                    throw new InvalidDataException("备份中的 config.plist 无效或版本不兼容：" + ex.Message, ex);
-                }
-
-                try
-                {
-                    ValidateAndLoadGestures(stagedGesturesPath, expectedGesturesVersion);
-                }
-                catch (Exception ex)
-                {
-                    throw new InvalidDataException("备份中的 gestures.wg2 无效或版本不兼容：" + ex.Message, ex);
-                }
-
-                var now = timestamp ?? DateTime.Now;
-                var prevConfigBackup = BackupCorruptedFile(targetConfigPath, now);
-                var prevGesturesBackup = BackupCorruptedFile(targetGesturesPath, now);
 
                 EnsureParentDirectory(targetConfigPath);
                 EnsureParentDirectory(targetGesturesPath);
 
-                File.Copy(stagedConfigPath, targetConfigPath, overwrite: true);
-                File.Copy(stagedGesturesPath, targetGesturesPath, overwrite: true);
+                var now = timestamp ?? DateTime.Now;
+                var token = Guid.NewGuid().ToString("N");
+                sameVolumeConfigTemp = targetConfigPath + ".restore.tmp." + token;
+                sameVolumeGesturesTemp = targetGesturesPath + ".restore.tmp." + token;
 
-                var restoredConfig = new PlistConfig(targetConfigPath);
-                var restoredStore = new JsonGestureIntentStore(targetGesturesPath, expectedGesturesVersion);
+                try
+                {
+                    File.Copy(stagedConfigPath, sameVolumeConfigTemp, overwrite: false);
+                    File.Copy(stagedGesturesPath, sameVolumeGesturesTemp, overwrite: false);
 
-                return new ZipRestoreResult(restoredConfig, restoredStore, prevConfigBackup, prevGesturesBackup);
+                    prevConfigBackup = BackupCorruptedFile(targetConfigPath, now);
+                    prevGesturesBackup = BackupCorruptedFile(targetGesturesPath, now);
+                }
+                catch (Exception ex)
+                {
+                    throw new ZipRestoreException(
+                        "replace",
+                        "准备恢复临时文件或备份原配置失败：" + ex.Message,
+                        diskModified: false,
+                        rollbackAttempted: false,
+                        rollbackSucceeded: true,
+                        previousConfigBackupPath: prevConfigBackup,
+                        previousGesturesBackupPath: prevGesturesBackup,
+                        innerException: ex);
+                }
+
+                try
+                {
+                    AtomicReplaceOrMove(sameVolumeConfigTemp, targetConfigPath);
+                    sameVolumeConfigTemp = null;
+                    configReplaced = true;
+
+                    AtomicReplaceOrMove(sameVolumeGesturesTemp, targetGesturesPath);
+                    sameVolumeGesturesTemp = null;
+                    gesturesReplaced = true;
+
+                    var restoredConfig = ValidateAndLoadConfig(targetConfigPath, expectedConfigVersion);
+                    var restoredStore = ValidateAndLoadGestures(targetGesturesPath, expectedGesturesVersion);
+
+                    return new ZipRestoreResult(restoredConfig, restoredStore, prevConfigBackup, prevGesturesBackup);
+                }
+                catch (Exception ex)
+                {
+                    var diskModified = configReplaced || gesturesReplaced;
+                    var rollbackSucceeded = true;
+                    string rollbackError = null;
+
+                    if (diskModified)
+                    {
+                        rollbackSucceeded = TryRollbackFiles(
+                            configReplaced ? targetConfigPath : null,
+                            prevConfigBackup,
+                            gesturesReplaced ? targetGesturesPath : null,
+                            prevGesturesBackup,
+                            out rollbackError);
+                    }
+
+                    var detail = ex.Message;
+                    if (!rollbackSucceeded && !string.IsNullOrEmpty(rollbackError))
+                    {
+                        detail += "；回滚失败：" + rollbackError;
+                    }
+
+                    throw new ZipRestoreException(
+                        "replace",
+                        detail,
+                        diskModified: diskModified,
+                        rollbackAttempted: diskModified,
+                        rollbackSucceeded: rollbackSucceeded,
+                        previousConfigBackupPath: prevConfigBackup,
+                        previousGesturesBackupPath: prevGesturesBackup,
+                        innerException: ex);
+                }
             }
             finally
             {
+                if (!string.IsNullOrEmpty(sameVolumeConfigTemp)) TryDeleteFile(sameVolumeConfigTemp);
+                if (!string.IsNullOrEmpty(sameVolumeGesturesTemp)) TryDeleteFile(sameVolumeGesturesTemp);
                 TryDeleteDirectory(stagingDir);
             }
         }
 
-        private static PlistConfig ValidateAndLoadConfig(string configPath, string expectedVersion)
+        internal static bool TryRollbackFiles(
+            string targetConfigPath,
+            string prevConfigBackupPath,
+            string targetGesturesPath,
+            string prevGesturesBackupPath,
+            out string errorMessage)
+        {
+            errorMessage = null;
+            var errors = new List<string>();
+
+            if (!string.IsNullOrEmpty(targetConfigPath) && !string.IsNullOrEmpty(prevConfigBackupPath) && File.Exists(prevConfigBackupPath))
+            {
+                try
+                {
+                    RestoreSingleFileFromBackup(prevConfigBackupPath, targetConfigPath);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add("config.plist: " + ex.Message);
+                }
+            }
+
+            if (!string.IsNullOrEmpty(targetGesturesPath) && !string.IsNullOrEmpty(prevGesturesBackupPath) && File.Exists(prevGesturesBackupPath))
+            {
+                try
+                {
+                    RestoreSingleFileFromBackup(prevGesturesBackupPath, targetGesturesPath);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add("gestures.wg2: " + ex.Message);
+                }
+            }
+
+            if (errors.Count > 0)
+            {
+                errorMessage = string.Join("; ", errors);
+                return false;
+            }
+
+            return true;
+        }
+
+        private static void RestoreSingleFileFromBackup(string backupPath, string targetPath)
+        {
+            var rollbackTemp = targetPath + ".rollback.tmp." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.Copy(backupPath, rollbackTemp, overwrite: false);
+                AtomicReplaceOrMove(rollbackTemp, targetPath);
+            }
+            catch
+            {
+                TryDeleteFile(rollbackTemp);
+                throw;
+            }
+        }
+
+        private static void ExtractAndValidateZipToDirectory(
+            string zipFilePath,
+            string stagingDir,
+            string expectedConfigVersion,
+            string expectedGesturesVersion,
+            long maxEntryBytes)
+        {
+            string _;
+            string __;
+            ExtractAndValidateZipToDirectory(zipFilePath, stagingDir, expectedConfigVersion, expectedGesturesVersion, maxEntryBytes, out _, out __);
+        }
+
+        private static void ExtractAndValidateZipToDirectory(
+            string zipFilePath,
+            string stagingDir,
+            string expectedConfigVersion,
+            string expectedGesturesVersion,
+            long maxEntryBytes,
+            out string stagedConfigPath,
+            out string stagedGesturesPath)
+        {
+            stagedConfigPath = Path.Combine(stagingDir, ConfigFileName);
+            stagedGesturesPath = Path.Combine(stagingDir, GesturesFileName);
+
+            try
+            {
+                using (var archive = ZipFile.OpenRead(zipFilePath))
+                {
+                    ZipArchiveEntry configEntry;
+                    ZipArchiveEntry gesturesEntry;
+                    FindUniqueSameDirectoryPair(archive, out configEntry, out gesturesEntry);
+
+                    ExtractEntryWithSizeLimit(configEntry, stagedConfigPath, maxEntryBytes);
+                    ExtractEntryWithSizeLimit(gesturesEntry, stagedGesturesPath, maxEntryBytes);
+                }
+            }
+            catch (InvalidDataException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidDataException("无法读取备份压缩包，文件可能已损坏。", ex);
+            }
+
+            try
+            {
+                ValidateAndLoadConfig(stagedConfigPath, expectedConfigVersion);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidDataException("备份中的 config.plist 无效或版本不兼容：" + ex.Message, ex);
+            }
+
+            try
+            {
+                ValidateAndLoadGestures(stagedGesturesPath, expectedGesturesVersion);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidDataException("备份中的 gestures.wg2 无效或版本不兼容：" + ex.Message, ex);
+            }
+        }
+
+        internal static PlistConfig ValidateAndLoadConfig(string configPath, string expectedVersion)
         {
             var cfg = new PlistConfig(configPath);
             if (!string.Equals(cfg.FileVersion, expectedVersion, StringComparison.Ordinal))
@@ -343,10 +687,97 @@ namespace WGestures.App
                     cfg.FileVersion ?? "<null>"));
             }
 
+            ValidateConfigSchema(cfg);
             return cfg;
         }
 
-        private static JsonGestureIntentStore ValidateAndLoadGestures(string gesturesPath, string expectedVersion)
+        internal static void ValidateConfigSchema(PlistConfig cfg)
+        {
+            if (cfg == null)
+            {
+                throw new InvalidDataException("config.plist 为空。");
+            }
+
+            // Required keys consumed directly by startup/settings paths
+            if (!cfg.IsSet(ConfigKeys.AutoStart))
+            {
+                throw new InvalidDataException("config.plist 缺少必需键 AutoStart。");
+            }
+
+            // Validate boolean keys when present
+            foreach (var key in BoolConfigKeys)
+            {
+                if (!cfg.IsSet(key)) continue;
+                try
+                {
+                    cfg.Get<bool>(key);
+                }
+                catch (InvalidCastException)
+                {
+                    throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture, "config.plist 键 {0} 必须是布尔值。", key));
+                }
+            }
+
+            // Validate integer range keys when present
+            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerTriggerButton, 1, 255);
+            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerInitialValidMove, 1, 500);
+            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerStayTimeoutMillis, 50, 10000);
+            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerInitialStayTimoutMillis, 50, 10000);
+
+            foreach (var colorKey in ColorConfigKeys)
+            {
+                if (!cfg.IsSet(colorKey)) continue;
+                try
+                {
+                    cfg.Get<int>(colorKey);
+                }
+                catch (InvalidCastException)
+                {
+                    throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture, "config.plist 键 {0} 必须是整数颜色值。", colorKey));
+                }
+            }
+
+            if (cfg.IsSet(ConfigKeys.PauseResumeHotKey))
+            {
+                try
+                {
+                    var bytes = cfg.Get<byte[]>(ConfigKeys.PauseResumeHotKey);
+                    if (bytes == null || (bytes.Length != 0 && bytes.Length != 8))
+                    {
+                        throw new InvalidDataException("config.plist 键 PauseResumeHotKey 格式无效。");
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                    throw new InvalidDataException("config.plist 键 PauseResumeHotKey 必须是二进制数据。");
+                }
+            }
+        }
+
+        private static void ValidateIntKeyRange(PlistConfig cfg, string key, int min, int max)
+        {
+            if (!cfg.IsSet(key)) return;
+
+            int val;
+            try
+            {
+                val = cfg.Get<int>(key);
+            }
+            catch (InvalidCastException)
+            {
+                throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture, "config.plist 键 {0} 必须是整数。", key));
+            }
+
+            if (val < min || val > max)
+            {
+                throw new InvalidDataException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "config.plist 键 {0} 的值 {1} 超出允许范围 [{2}, {3}]。",
+                    key, val, min, max));
+            }
+        }
+
+        internal static JsonGestureIntentStore ValidateAndLoadGestures(string gesturesPath, string expectedVersion)
         {
             var store = new JsonGestureIntentStore(gesturesPath, expectedVersion);
             if (!string.Equals(store.FileVersion, expectedVersion, StringComparison.Ordinal))
@@ -366,25 +797,144 @@ namespace WGestures.App
             return store;
         }
 
-        private static ZipArchiveEntry FindBackupEntry(ZipArchive archive, string targetFileName)
+        private static void FindUniqueSameDirectoryPair(
+            ZipArchive archive,
+            out ZipArchiveEntry configEntry,
+            out ZipArchiveEntry gesturesEntry)
         {
-            var candidates = archive.Entries
-                .Where(e =>
-                    !string.IsNullOrEmpty(e.Name) &&
-                    !e.FullName.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase) &&
-                    !e.FullName.StartsWith("__MACOSX\\", StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(e.Name, targetFileName, StringComparison.OrdinalIgnoreCase))
+            var configEntries = archive.Entries
+                .Where(e => IsCandidateEntry(e, ConfigFileName))
                 .ToList();
 
-            if (candidates.Count == 0)
+            var gesturesEntries = archive.Entries
+                .Where(e => IsCandidateEntry(e, GesturesFileName))
+                .ToList();
+
+            if (configEntries.Count == 0 || gesturesEntries.Count == 0)
             {
-                return null;
+                throw new InvalidDataException("备份压缩包缺少 config.plist 或 gestures.wg2 文件。");
             }
 
-            var rootMatch = candidates.FirstOrDefault(e =>
-                string.Equals(e.FullName.TrimStart('/', '\\'), targetFileName, StringComparison.OrdinalIgnoreCase));
+            if (configEntries.Count > 1 || gesturesEntries.Count > 1)
+            {
+                throw new InvalidDataException("备份压缩包包含多个 config.plist 或 gestures.wg2 文件，无法唯一确定恢复目标。");
+            }
 
-            return rootMatch ?? candidates[0];
+            var cfg = configEntries[0];
+            var ges = gesturesEntries[0];
+
+            var cfgDir = NormalizeArchiveDirectory(cfg.FullName);
+            var gesDir = NormalizeArchiveDirectory(ges.FullName);
+            if (!string.Equals(cfgDir, gesDir, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException("备份压缩包中的 config.plist 与 gestures.wg2 不在同一目录，拒绝恢复。");
+            }
+
+            configEntry = cfg;
+            gesturesEntry = ges;
+        }
+
+        private static bool IsCandidateEntry(ZipArchiveEntry entry, string targetFileName)
+        {
+            if (entry == null || string.IsNullOrEmpty(entry.Name)) return false;
+
+            var normalized = entry.FullName.Replace('\\', '/').TrimStart('/');
+            if (normalized.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return string.Equals(entry.Name, targetFileName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string NormalizeArchiveDirectory(string fullName)
+        {
+            var normalized = (fullName ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            var lastSlash = normalized.LastIndexOf('/');
+            return lastSlash < 0 ? string.Empty : normalized.Substring(0, lastSlash);
+        }
+
+        private static void ExtractEntryWithSizeLimit(ZipArchiveEntry entry, string destinationPath, long maxBytes)
+        {
+            if (maxBytes <= 0) maxBytes = MaxExtractedEntryBytes;
+
+            using (var input = entry.Open())
+            using (var output = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                var buffer = new byte[81920];
+                long totalWritten = 0;
+                int read;
+                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    totalWritten += read;
+                    if (totalWritten > maxBytes)
+                    {
+                        throw new InvalidDataException(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "备份文件 {0} 解压后体积超过安全上限（{1} 字节）。",
+                            entry.Name,
+                            maxBytes));
+                    }
+
+                    output.Write(buffer, 0, read);
+                }
+            }
+        }
+
+        private static void AtomicReplaceOrMove(string sourceTempPath, string destinationPath)
+        {
+            if (File.Exists(destinationPath))
+            {
+                File.Replace(sourceTempPath, destinationPath, null, ignoreMetadataErrors: true);
+            }
+            else
+            {
+                File.Move(sourceTempPath, destinationPath);
+            }
+        }
+
+        private static bool IsFileAlreadyExistsException(IOException ex, string path)
+        {
+            if (ex == null) return false;
+            var hr = ex.HResult;
+            return hr == HResultFileExists || hr == HResultAlreadyExists || File.Exists(path);
+        }
+
+        internal static bool IsFileLockOrPermissionException(Exception ex)
+        {
+            for (var current = ex; current != null; current = current.InnerException)
+            {
+                if (current is UnauthorizedAccessException)
+                {
+                    return true;
+                }
+
+                var ioEx = current as IOException;
+                if (ioEx != null)
+                {
+                    var hr = ioEx.HResult;
+                    if (hr == HResultSharingViolation || hr == HResultLockViolation || hr == HResultAccessDenied)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsPathInDirectory(string filePath, string directoryPath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(directoryPath))
+            {
+                return false;
+            }
+
+            var normalizedFile = Path.GetFullPath(filePath);
+            var normalizedDir = Path.GetFullPath(directoryPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+
+            return normalizedFile.StartsWith(normalizedDir, StringComparison.OrdinalIgnoreCase);
         }
 
         private static void EnsureParentDirectory(string filePath)

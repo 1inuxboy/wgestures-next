@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Per-Monitor V2 DPI scaling, cross-screen/display-change canvas cleanup, and synchronized timer/GDI disposal.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -266,10 +269,18 @@ namespace WGestures.View.Impl.Windows
         private void HandlePathGrow(PathEventArgs args)
         {
             if (!ShowPath && !ShowCommandName) return;
+            if (!_viewActive || _canvasBuf == null || _canvasWindow == null) return;
             
             _pointCount++;
 
             var curPos = args.Location;//ToUpLeftCoord(args.Location);
+
+            // Cancel and clear stale canvas if display settings changed or cursor crossed to another monitor mid-gesture.
+            if (_displaySettingsDirty || !_screenBounds.Contains(curPos))
+            {
+                EndView();
+                return;
+            }
 
             if (ShowPath)
             {
@@ -431,6 +442,8 @@ namespace WGestures.View.Impl.Windows
         }
         #endregion
 
+        private volatile bool _viewActive;
+
         private void BeginView()
         {
             Debug.WriteLine("BeginView");
@@ -446,6 +459,7 @@ namespace WGestures.View.Impl.Windows
 
             _canvasWindow.TopMost = true;
             _canvasWindow.Visible = true;
+            _viewActive = true;
 
             if (ShowPath)
             {            
@@ -461,6 +475,8 @@ namespace WGestures.View.Impl.Windows
 
         private void DrawAndUpdate()
         {
+            if (!_viewActive || _canvasBuf == null || _canvasWindow == null) return;
+
             Draw();
 
             #region 更新到窗口上
@@ -575,6 +591,8 @@ namespace WGestures.View.Impl.Windows
         private void EndView()
         {
             Debug.WriteLine("EndView");
+            _viewActive = false;
+            if (_canvasBuf == null || _canvasWindow == null) return;
             if (ShowPath)
             {
                 var g = _canvasBuf.BeginDraw();
@@ -636,9 +654,12 @@ namespace WGestures.View.Impl.Windows
 
         private void OnFadeOutTimerElapsed(object o, ElapsedEventArgs e)
         {
-            lock (_fadeOuTimer)
+            var timer = _fadeOuTimer;
+            if (timer == null) return;
+
+            lock (timer)
             {
-                if (!_fadeOuTimer.Enabled) return;
+                if (IsDisposed || !timer.Enabled || _canvasBuf == null || _canvasWindow == null) return;
 
                 Debug.Write("*");
 
@@ -649,7 +670,7 @@ namespace WGestures.View.Impl.Windows
                 if (before < _canvasOpacity)
                 {                    
                     EndView();
-                    _fadeOuTimer.Enabled = false;
+                    timer.Enabled = false;
                 }
                 else
                 {
@@ -786,6 +807,11 @@ namespace WGestures.View.Impl.Windows
         {
 
             if (IsDisposed) return;
+            IsDisposed = true;
+            _viewActive = false;
+
+            SystemEvents.DisplaySettingsChanged -= SystemDisplaySettingsChanged;
+            SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
 
             #region unregistor events
             _gestureParser.IntentRecognized -= HandleIntentRecognized;
@@ -802,6 +828,19 @@ namespace WGestures.View.Impl.Windows
             _gestureParser.CommandReportStatus -= HandleCommandReportStatus;
 
             #endregion
+
+            // Stop fadeout timer and synchronize with any in-flight callback BEFORE disposing GDI/window resources.
+            var timer = _fadeOuTimer;
+            if (timer != null)
+            {
+                lock (timer)
+                {
+                    timer.Enabled = false;
+                    timer.Elapsed -= OnFadeOutTimerElapsed;
+                    timer.Dispose();
+                    _fadeOuTimer = null;
+                }
+            }
 
             #region dispose pens
             if (_mainPen != null) _mainPen.Dispose();
@@ -844,19 +883,7 @@ namespace WGestures.View.Impl.Windows
                 _labelFont = null;
             }
 
-            if (_fadeOuTimer != null)
-            {
-                _fadeOuTimer.Elapsed -= OnFadeOutTimerElapsed;
-                _fadeOuTimer.Dispose();
-                _fadeOuTimer = null;
-            }
-
-            SystemEvents.DisplaySettingsChanged -= SystemDisplaySettingsChanged;
-            SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
-
-
             Debug.WriteLine("Dispose");
-            IsDisposed = true;
 
         }
 

@@ -1,3 +1,6 @@
+// WGestures Next — Added 2026-12-29: Per-Monitor V2 DPI query and scaling helpers.
+// Licensed under GNU GPL v2.0 (see LICENSE).
+
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;

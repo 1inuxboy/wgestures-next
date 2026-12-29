@@ -1,3 +1,6 @@
+// WGestures Next — Modified/Added 2026-12-29: On-demand UAC elevation, restart handoff, and UIPI hint coordinator.
+// Licensed under GNU GPL v2.0 (see LICENSE).
+
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -18,11 +21,12 @@ namespace WGestures.App
     internal static class ElevationHelper
     {
         public const string WaitForRestartArg = "--wait-for-restart";
-        public const string ElevatedAutoStartTaskName = "WGesturesElevatedAutoStart";
+        public const string WaitPidArg = "--wait-pid";
         public const string ElevatedWindowHintMessage = "当前窗口为管理员权限，如需在此窗口使用手势，可在托盘菜单选择「以管理员身份重启」。";
 
         internal const int ErrorAccessDenied = 5;
         internal const int ErrorCancelled = 1223;
+        internal const int DefaultRestartWaitTimeoutMs = 15000;
 
         private const uint ProcessQueryLimitedInformation = 0x1000;
         private const uint TokenQuery = 0x0008;
@@ -45,6 +49,16 @@ namespace WGestures.App
             }
         }
 
+        public static string BuildWaitForRestartArguments(int previousProcessId)
+        {
+            if (previousProcessId > 0)
+            {
+                return string.Format("{0} {1} {2}", WaitForRestartArg, WaitPidArg, previousProcessId);
+            }
+
+            return WaitForRestartArg;
+        }
+
         public static bool HasWaitForRestartArg(string[] args)
         {
             if (args == null || args.Length == 0) return false;
@@ -58,6 +72,73 @@ namespace WGestures.App
             }
 
             return false;
+        }
+
+        public static bool TryGetWaitPidArg(string[] args, out int pid)
+        {
+            pid = 0;
+            if (args == null || args.Length == 0) return false;
+
+            for (var i = 0; i < args.Length; i++)
+            {
+                var arg = args[i];
+                if (string.IsNullOrEmpty(arg)) continue;
+
+                if (string.Equals(arg, WaitPidArg, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i + 1 < args.Length && int.TryParse(args[i + 1], out var parsed) && parsed > 0)
+                    {
+                        pid = parsed;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                var prefix = WaitPidArg + "=";
+                if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    var value = arg.Substring(prefix.Length);
+                    if (int.TryParse(value, out var parsed) && parsed > 0)
+                    {
+                        pid = parsed;
+                        return true;
+                    }
+
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        public static bool WaitForProcessExit(int processId, int timeoutMs = DefaultRestartWaitTimeoutMs)
+        {
+            if (processId <= 0) return true;
+            if (timeoutMs < 0) timeoutMs = 0;
+
+            try
+            {
+                using (var proc = Process.GetProcessById(processId))
+                {
+                    if (proc.HasExited) return true;
+                    return proc.WaitForExit(timeoutMs);
+                }
+            }
+            catch (ArgumentException)
+            {
+                // Process already exited.
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+            catch
+            {
+                // Access denied or transient failure: fall back to mutex polling.
+                return false;
+            }
         }
 
         public static bool IsForegroundWindowElevated()
@@ -207,31 +288,34 @@ namespace WGestures.App
             return false;
         }
 
-        public static ProcessStartInfo CreateElevatedRestartStartInfo(string executablePath, string arguments = WaitForRestartArg)
+        public static ProcessStartInfo CreateElevatedRestartStartInfo(string executablePath, int? previousProcessId = null)
         {
             ValidateExecutablePath(executablePath);
 
+            var pid = previousProcessId.HasValue ? previousProcessId.Value : Process.GetCurrentProcess().Id;
             var workingDir = Path.GetDirectoryName(executablePath);
             return new ProcessStartInfo
             {
                 FileName = executablePath,
-                Arguments = arguments ?? string.Empty,
+                Arguments = BuildWaitForRestartArguments(pid),
                 WorkingDirectory = string.IsNullOrEmpty(workingDir) ? string.Empty : workingDir,
                 UseShellExecute = true,
                 Verb = "runas"
             };
         }
 
-        public static ElevationRestartResult TryRestartAsAdministrator(string executablePath, out string errorMessage)
+        public static ElevationRestartResult TryRestartAsAdministrator(string executablePath, int previousProcessId, out string errorMessage)
         {
             return TryRestartAsAdministrator(
                 executablePath,
+                previousProcessId,
                 psi => Process.Start(psi),
                 out errorMessage);
         }
 
         internal static ElevationRestartResult TryRestartAsAdministrator(
             string executablePath,
+            int previousProcessId,
             Action<ProcessStartInfo> processStarter,
             out string errorMessage)
         {
@@ -240,7 +324,7 @@ namespace WGestures.App
 
             try
             {
-                var startInfo = CreateElevatedRestartStartInfo(executablePath);
+                var startInfo = CreateElevatedRestartStartInfo(executablePath, previousProcessId);
                 processStarter(startInfo);
                 return ElevationRestartResult.Started;
             }
@@ -255,25 +339,28 @@ namespace WGestures.App
             }
         }
 
-        internal static void ValidateTaskName(string taskName)
+        /// <summary>
+        /// Checks whether a Windows path is fully qualified (drive + separator like C:\ or UNC \\server\share),
+        /// rejecting relative and drive-relative paths such as "C:foo.exe" or "\foo.exe".
+        /// </summary>
+        internal static bool IsFullyQualifiedWindowsPath(string path)
         {
-            if (string.IsNullOrWhiteSpace(taskName))
+            if (string.IsNullOrWhiteSpace(path)) return false;
+
+            var trimmed = path.Trim();
+            if (trimmed.Length < 3) return false;
+
+            if (trimmed.StartsWith(@"\\", StringComparison.Ordinal))
             {
-                throw new ArgumentException("Task name must not be empty.", nameof(taskName));
+                // Require at least \\server\share
+                var rest = trimmed.Substring(2);
+                var sep = rest.IndexOfAny(new[] { '\\', '/' });
+                return sep > 0 && sep + 1 < rest.Length;
             }
 
-            for (var i = 0; i < taskName.Length; i++)
-            {
-                var ch = taskName[i];
-                var valid = (ch >= 'a' && ch <= 'z')
-                    || (ch >= 'A' && ch <= 'Z')
-                    || (ch >= '0' && ch <= '9')
-                    || ch == '_' || ch == '-' || ch == '.';
-                if (!valid)
-                {
-                    throw new ArgumentException("Task name contains invalid characters.", nameof(taskName));
-                }
-            }
+            var drive = trimmed[0];
+            var isLetter = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+            return isLetter && trimmed[1] == ':' && (trimmed[2] == '\\' || trimmed[2] == '/');
         }
 
         internal static void ValidateExecutablePath(string executablePath)
@@ -283,183 +370,24 @@ namespace WGestures.App
                 throw new ArgumentException("Executable path must not be empty.", nameof(executablePath));
             }
 
-            if (!Path.IsPathRooted(executablePath))
+            if (!IsFullyQualifiedWindowsPath(executablePath))
             {
-                throw new ArgumentException("Executable path must be an absolute path.", nameof(executablePath));
+                throw new ArgumentException("Executable path must be a fully qualified path.", nameof(executablePath));
+            }
+
+            var invalidChars = Path.GetInvalidPathChars();
+            for (var i = 0; i < executablePath.Length; i++)
+            {
+                var ch = executablePath[i];
+                if (char.IsControl(ch) || Array.IndexOf(invalidChars, ch) >= 0)
+                {
+                    throw new ArgumentException("Executable path contains invalid characters.", nameof(executablePath));
+                }
             }
 
             if (!executablePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             {
                 throw new ArgumentException("Executable path must point to an .exe file.", nameof(executablePath));
-            }
-
-            for (var i = 0; i < executablePath.Length; i++)
-            {
-                var ch = executablePath[i];
-                if (char.IsControl(ch)
-                    || ch == '"' || ch == '\'' || ch == '&' || ch == '|'
-                    || ch == ';' || ch == '<' || ch == '>' || ch == '%'
-                    || ch == '^' || ch == '`')
-                {
-                    throw new ArgumentException("Executable path contains disallowed characters.", nameof(executablePath));
-                }
-            }
-        }
-
-        internal static string BuildCreateScheduledTaskArguments(string taskName, string executablePath)
-        {
-            ValidateTaskName(taskName);
-            ValidateExecutablePath(executablePath);
-
-            // Wrap executablePath in escaped quotes for schtasks /TR so paths with spaces execute safely.
-            var escapedTaskRun = "\\\"" + executablePath + "\\\"";
-            return string.Format("/Create /TN \"{0}\" /TR \"{1}\" /SC ONLOGON /RL HIGHEST /F", taskName, escapedTaskRun);
-        }
-
-        internal static string BuildDeleteScheduledTaskArguments(string taskName)
-        {
-            ValidateTaskName(taskName);
-            return string.Format("/Delete /TN \"{0}\" /F", taskName);
-        }
-
-        internal static string BuildQueryScheduledTaskArguments(string taskName)
-        {
-            ValidateTaskName(taskName);
-            return string.Format("/Query /TN \"{0}\"", taskName);
-        }
-
-        public static bool IsElevatedAutoStartRegistered(string taskName = ElevatedAutoStartTaskName)
-        {
-            return IsElevatedAutoStartRegistered(taskName, RunSchtasks);
-        }
-
-        internal static bool IsElevatedAutoStartRegistered(
-            string taskName,
-            Func<string, SchtasksResult> runner)
-        {
-            try
-            {
-                var args = BuildQueryScheduledTaskArguments(taskName);
-                var result = runner(args);
-                return result.ExitCode == 0;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        public static bool RegisterElevatedAutoStart(
-            string executablePath,
-            out string errorMessage,
-            string taskName = ElevatedAutoStartTaskName)
-        {
-            return RegisterElevatedAutoStart(executablePath, taskName, RunSchtasks, out errorMessage);
-        }
-
-        internal static bool RegisterElevatedAutoStart(
-            string executablePath,
-            string taskName,
-            Func<string, SchtasksResult> runner,
-            out string errorMessage)
-        {
-            errorMessage = null;
-            try
-            {
-                var args = BuildCreateScheduledTaskArguments(taskName, executablePath);
-                var result = runner(args);
-                if (result.ExitCode == 0)
-                {
-                    return true;
-                }
-
-                errorMessage = string.IsNullOrWhiteSpace(result.ErrorOutput)
-                    ? string.Format("schtasks 退出码: {0}", result.ExitCode)
-                    : result.ErrorOutput.Trim();
-                return false;
-            }
-            catch (Exception ex)
-            {
-                errorMessage = ex.Message;
-                return false;
-            }
-        }
-
-        public static bool UnregisterElevatedAutoStart(
-            out string errorMessage,
-            string taskName = ElevatedAutoStartTaskName)
-        {
-            return UnregisterElevatedAutoStart(taskName, RunSchtasks, out errorMessage);
-        }
-
-        internal static bool UnregisterElevatedAutoStart(
-            string taskName,
-            Func<string, SchtasksResult> runner,
-            out string errorMessage)
-        {
-            errorMessage = null;
-            try
-            {
-                var args = BuildDeleteScheduledTaskArguments(taskName);
-                var result = runner(args);
-                if (result.ExitCode == 0)
-                {
-                    return true;
-                }
-
-                errorMessage = string.IsNullOrWhiteSpace(result.ErrorOutput)
-                    ? string.Format("schtasks 退出码: {0}", result.ExitCode)
-                    : result.ErrorOutput.Trim();
-                return false;
-            }
-            catch (Exception ex)
-            {
-                errorMessage = ex.Message;
-                return false;
-            }
-        }
-
-        internal struct SchtasksResult
-        {
-            public int ExitCode;
-            public string StandardOutput;
-            public string ErrorOutput;
-        }
-
-        private static SchtasksResult RunSchtasks(string arguments)
-        {
-            var schtasksPath = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
-            var psi = new ProcessStartInfo
-            {
-                FileName = schtasksPath,
-                Arguments = arguments,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            using (var process = Process.Start(psi))
-            {
-                if (process == null)
-                {
-                    return new SchtasksResult { ExitCode = -1, ErrorOutput = "无法启动 schtasks.exe" };
-                }
-
-                var stdOut = process.StandardOutput.ReadToEnd();
-                var stdErr = process.StandardError.ReadToEnd();
-                if (!process.WaitForExit(10000))
-                {
-                    try { process.Kill(); } catch { }
-                    return new SchtasksResult { ExitCode = -1, ErrorOutput = "执行 schtasks.exe 超时" };
-                }
-
-                return new SchtasksResult
-                {
-                    ExitCode = process.ExitCode,
-                    StandardOutput = stdOut,
-                    ErrorOutput = stdErr
-                };
             }
         }
 
@@ -509,8 +437,9 @@ namespace WGestures.App
     {
         private readonly Func<bool> _isCurrentProcessElevated;
         private readonly Func<bool> _isHintEnabled;
+        private readonly Func<bool> _canShowHint;
         private readonly Func<uint, bool> _isTargetProcessElevated;
-        private readonly Action _showHintAction;
+        private readonly Func<bool> _showHintAction;
         private int _hasShownInSession;
 
         public bool HasShownInSession => Volatile.Read(ref _hasShownInSession) != 0;
@@ -520,52 +449,86 @@ namespace WGestures.App
             Func<bool> isHintEnabled,
             Func<uint, bool> isTargetProcessElevated,
             Action showHintAction)
+            : this(
+                isCurrentProcessElevated,
+                isHintEnabled,
+                () => true,
+                isTargetProcessElevated,
+                showHintAction == null ? (Func<bool>)null : () => { showHintAction(); return true; })
+        {
+        }
+
+        public ElevatedWindowHintCoordinator(
+            Func<bool> isCurrentProcessElevated,
+            Func<bool> isHintEnabled,
+            Func<bool> canShowHint,
+            Func<uint, bool> isTargetProcessElevated,
+            Func<bool> showHintAction)
         {
             _isCurrentProcessElevated = isCurrentProcessElevated ?? throw new ArgumentNullException(nameof(isCurrentProcessElevated));
             _isHintEnabled = isHintEnabled ?? throw new ArgumentNullException(nameof(isHintEnabled));
+            _canShowHint = canShowHint ?? throw new ArgumentNullException(nameof(canShowHint));
             _isTargetProcessElevated = isTargetProcessElevated ?? throw new ArgumentNullException(nameof(isTargetProcessElevated));
             _showHintAction = showHintAction ?? throw new ArgumentNullException(nameof(showHintAction));
         }
 
         public bool TryNotifyIfElevatedTarget(uint targetProcessId)
         {
-            if (Volatile.Read(ref _hasShownInSession) != 0)
-            {
-                return false;
-            }
-
-            if (_isCurrentProcessElevated())
-            {
-                return false;
-            }
-
-            if (!_isHintEnabled())
-            {
-                return false;
-            }
-
-            bool targetElevated;
             try
             {
-                targetElevated = _isTargetProcessElevated(targetProcessId);
+                if (Volatile.Read(ref _hasShownInSession) != 0)
+                {
+                    return false;
+                }
+
+                if (_isCurrentProcessElevated())
+                {
+                    return false;
+                }
+
+                if (!_isHintEnabled())
+                {
+                    return false;
+                }
+
+                if (!_canShowHint())
+                {
+                    return false;
+                }
+
+                if (!_isTargetProcessElevated(targetProcessId))
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _hasShownInSession, 1, 0) != 0)
+                {
+                    return false;
+                }
+
+                bool shown;
+                try
+                {
+                    shown = _showHintAction();
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _hasShownInSession, 0);
+                    return false;
+                }
+
+                if (!shown)
+                {
+                    Interlocked.Exchange(ref _hasShownInSession, 0);
+                    return false;
+                }
+
+                return true;
             }
             catch
             {
                 return false;
             }
-
-            if (!targetElevated)
-            {
-                return false;
-            }
-
-            if (Interlocked.CompareExchange(ref _hasShownInSession, 1, 0) != 0)
-            {
-                return false;
-            }
-
-            _showHintAction();
-            return true;
         }
     }
 }

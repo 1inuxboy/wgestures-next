@@ -172,6 +172,41 @@ namespace WGestures.Tests
             Assert.True(AutoStarter.IsShortcutRegistered(shortcutPath, appPath));
         }
 
+        [Fact]
+        public void EnsureShortcutRegistered_WhenWriterFails_PreservesExistingShortcutAndThrows()
+        {
+            var shortcutPath = Path.Combine(_tempRoot, "PreserveOld.lnk");
+            var oldExe = CreateDummyExe("OldStable", "WGestures.exe");
+            var newExe = CreateDummyExe("NewBroken", "WGestures.exe");
+
+            AutoStarter.CreateShortcut(shortcutPath, oldExe);
+            Assert.True(AutoStarter.IsShortcutRegistered(shortcutPath, oldExe));
+
+            Assert.Throws<IOException>(() =>
+                AutoStarter.EnsureShortcutRegistered(shortcutPath, newExe, (_, __) => false));
+
+            // Existing shortcut must still exist and point to oldExe untouched
+            Assert.True(File.Exists(shortcutPath));
+            Assert.True(AutoStarter.IsShortcutRegistered(shortcutPath, oldExe));
+        }
+
+        [Fact]
+        public void NormalizePath_RejectsDriveRelativeAndRelativePaths_AcceptsSpecialChars()
+        {
+            Assert.Null(AutoStarter.NormalizePath(@"C:WGestures.exe"));
+            Assert.Null(AutoStarter.NormalizePath(@"\WGestures.exe"));
+            Assert.Null(AutoStarter.NormalizePath(@"relative\WGestures.exe"));
+
+            var specialDir = Path.Combine(_tempRoot, "R&D's Apps");
+            Directory.CreateDirectory(specialDir);
+            var specialExe = Path.Combine(specialDir, "WGestures.exe");
+            File.WriteAllBytes(specialExe, new byte[0]);
+
+            var shortcutPath = Path.Combine(_tempRoot, "SpecialChars.lnk");
+            Assert.True(AutoStarter.EnsureShortcutRegistered(shortcutPath, specialExe));
+            Assert.True(AutoStarter.IsShortcutRegistered(shortcutPath, specialExe));
+        }
+
         private string CreateDummyExe(string folderName, string fileName)
         {
             var dir = Path.Combine(_tempRoot, folderName);

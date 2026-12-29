@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Added full-snapshot ReplaceWith and CloneEntries helpers for transactional config restore.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.Collections;
  using System.Collections.Generic;
  using System.Linq;
@@ -72,6 +75,32 @@ namespace WGestures.Common.Config
                 }
             }
 
+        }
+
+        public void ReplaceWith(IConfig from)
+        {
+            var next = new Dictionary<string, object>();
+            if (from != null)
+            {
+                foreach (var kv in from)
+                {
+                    next[kv.Key] = kv.Value;
+                }
+            }
+
+            _dict = next;
+        }
+
+        public Dictionary<string, object> CloneEntries()
+        {
+            return new Dictionary<string, object>(_dict);
+        }
+
+        public void RestoreEntries(Dictionary<string, object> entries)
+        {
+            _dict = entries != null
+                ? new Dictionary<string, object>(entries)
+                : new Dictionary<string, object>();
         }
 
         public IEnumerator<KeyValuePair<string, object>> GetEnumerator()

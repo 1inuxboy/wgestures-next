@@ -1,13 +1,17 @@
-1 先执行 !绿化&卸载.bat，导入证书
-2 如果您使用的不是windows系统管理员用户 
-  需 右键 WGestures.exe -> 属性 -> 兼容性，选中 以管理员身份运行此程序
+WGestures Next（绿色便携版）使用说明
+==================================================================
+
+1. 直接双击运行 WGestures.exe 即可使用，无需导入任何测试根证书或运行安装脚本。
+2. 配置文件与手势数据保存在程序同级目录的 user-data 文件夹中（config.plist / gestures.wg2）。
+   若从旧版绿色版迁移，退出旧版后将旧的 user-data 目录复制到同级目录即可（支持 plist v1 / wg2 v3；若格式不兼容或损坏，会自动备份原件后再重置）。
+3. 权限与管理员窗口说明：
+   - 默认以当前普通用户权限运行，安全且不弹窗。
+   - 受 Windows UIPI 安全边界限制，普通权限下无法在管理员窗口（如任务管理器、管理员终端）中触发手势。
+   - 如需在管理员窗口中使用手势，请右键系统托盘图标，选择「以管理员身份重启 (用于高权限窗口)」并在 UAC 弹窗中确认。
+   - 出于便携目录安全考虑，不提供无感高权限开机自启。
 
 ------------------------------------------------------------------
-绿化版
-https://github.com/qinxs/WGestures
-原作者
-https://github.com/yingDev/WGestures
-
-
-为何需要安装根证书？
-https://github.com/yingDev/WGestures/issues/7
+项目主页：https://github.com/1inuxboy/wgestures-next
+上游绿色版：https://github.com/qinxs/WGestures
+原始作者：https://github.com/yingDev/WGestures
+开源协议：GNU GPL v2.0（详见同目录 LICENSE）
