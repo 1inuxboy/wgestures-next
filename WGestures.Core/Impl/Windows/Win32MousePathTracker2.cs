@@ -223,19 +223,21 @@ namespace WGestures.Core.Impl.Windows
 
         //Virtual Gesturing
         private bool _isVirtualGesturing;
+        private int _effectiveInitialValidMove;
         
         #endregion
 
         public Win32MousePathTracker2()
         {
-            var dpiFactor = Native.GetScreenDpi()/96.0f;
+            var dpiFactor = DpiHelper.GetPrimaryDpiFactor();
             //properties defaults
             TriggerButton = /*GestureButtons.RightButton |*/ GestureTriggerButton.Middle;
-            InitialValidMove = (int)(5 * dpiFactor);
+            InitialValidMove = 5;
+            _effectiveInitialValidMove = CalculateInitialValidMove(InitialValidMove, dpiFactor);
             InitialStayTimeout = true;
             InitialStayTimeoutMillis = 150;
             
-            EffectiveMove = (int)(10 * dpiFactor) * 2;//todo: 增加灵敏度调整
+            EffectiveMove = CalculateEffectiveMove(0, dpiFactor, 3);//todo: 增加灵敏度调整
             StepSize = 3;// EffectiveMove/4;// (int) (EffectiveMove * 0.8 * dpiFactor);// EffectiveMove/8;
             StayTimeout = false;
             PerformNormalWhenTimeout = false;
@@ -884,12 +886,27 @@ namespace WGestures.Core.Impl.Windows
             return args.ShouldPathStart;
         }
         
+        public static int CalculateInitialValidMove(int configuredInitialValidMove, float dpiFactor)
+        {
+            if (configuredInitialValidMove <= 0) return 0;
+            return DpiHelper.ScaleByDpi(configuredInitialValidMove, dpiFactor, 1);
+        }
+
+        public static int CalculateEffectiveMove(int screenWidthPx, float dpiFactor, int stepSize = 3)
+        {
+            var clampedDpi = DpiHelper.ClampDpiFactor(dpiFactor);
+            var dpiBased = DpiHelper.ScaleByDpi(20, clampedDpi, 1);
+            var widthBased = screenWidthPx > 0 ? (int)Math.Round(screenWidthPx * 0.025f) : dpiBased;
+            var resolved = Math.Max(dpiBased, widthBased);
+            return Math.Max(Math.Max(1, stepSize), resolved);
+        }
+
         private void OnMouseDown()
         {
-            //hack: dunno how
-            var dpiFactor = Native.GetScreenDpi() / 96.0f;
+            var dpiFactor = DpiHelper.GetDpiFactorForPoint(_curPos);
             var screenBounds = Common.OsSpecific.Windows.Screen.GetBoundsOrFallback(_curPos);
-            EffectiveMove = Math.Max(1, (int)(screenBounds.Width * 0.025f));
+            _effectiveInitialValidMove = CalculateInitialValidMove(InitialValidMove, dpiFactor);
+            EffectiveMove = CalculateEffectiveMove(screenBounds.Width, dpiFactor, StepSize);
             //StepSize = 1;// (int)(EffectiveMove / 4.0f);
 
             _lastPoint = _curPos;
@@ -926,7 +943,7 @@ namespace WGestures.Core.Impl.Windows
                 }
 
                 var initialMoveDist = GetPointDistance(ref _curPos, ref _startPoint);
-                if (initialMoveDist > InitialValidMove)
+                if (initialMoveDist > _effectiveInitialValidMove)
                 {
                     _initialMoveValid = true;
 

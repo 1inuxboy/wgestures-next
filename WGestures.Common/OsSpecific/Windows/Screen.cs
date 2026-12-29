@@ -35,6 +35,8 @@ namespace WGestures.Common.OsSpecific.Windows
  
         private static object syncLock = new object();//used to lock this class before [....]'ing to SystemEvents
 
+        private static bool displayEventsHooked;
+
         private static int desktopChangedCount = -1;//static counter of desktop size changes
 
         private int currentDesktopChangedCount;// = -1;//instance-based counter used to invalidate WorkingArea
@@ -48,7 +50,7 @@ namespace WGestures.Common.OsSpecific.Windows
         private const int MONITORINFOF_PRIMARY        = 0x00000001;
  
         private static bool multiMonitorSupport = (User32.GetSystemMetrics(80) != 0);
-        private static Screen?[] screens;
+        private static volatile Screen?[] screens;
  
         internal Screen(IntPtr monitor) : this(monitor, IntPtr.Zero) {
         }
@@ -124,33 +126,47 @@ namespace WGestures.Common.OsSpecific.Windows
         /// </devdoc>
         public static Screen?[] AllScreens {
             get {
-                if (screens == null) {
-                    if (multiMonitorSupport) {
-                        MonitorEnumCallback closure = new MonitorEnumCallback();
-                        User32.MonitorEnumProc proc = new User32.MonitorEnumProc(closure.Callback);
-                        User32.EnumDisplayMonitors(new HandleRef(), null, proc, IntPtr.Zero);
- 
-                        if (closure.screens.Count > 0) {
-                            Screen?[] temp = new Screen?[closure.screens.Count];
-                            closure.screens.CopyTo(temp, 0);
-                            screens = temp;
+                var cached = screens;
+                if (cached != null) {
+                    return cached;
+                }
+
+                lock (syncLock) {
+                    if (screens == null) {
+                        EnsureDisplayEventsHooked();
+
+                        if (multiMonitorSupport) {
+                            MonitorEnumCallback closure = new MonitorEnumCallback();
+                            User32.MonitorEnumProc proc = new User32.MonitorEnumProc(closure.Callback);
+                            User32.EnumDisplayMonitors(new HandleRef(), null, proc, IntPtr.Zero);
+
+                            if (closure.screens.Count > 0) {
+                                Screen?[] temp = new Screen?[closure.screens.Count];
+                                closure.screens.CopyTo(temp, 0);
+                                screens = temp;
+                            }
+                            else {
+                                screens = new Screen?[] {new Screen((IntPtr)PRIMARY_MONITOR)};
+                            }
                         }
                         else {
-                            screens = new Screen?[] {new Screen((IntPtr)PRIMARY_MONITOR)};
+                            screens = new Screen?[] {PrimaryScreen};
                         }
                     }
-                    else {
-                        screens = new Screen?[] {PrimaryScreen};
-                    }
- 
-                    // Now that we have our screens, attach a display setting changed
-                    // event so that we know when to invalidate them.
-                    //
-                    SystemEvents.DisplaySettingsChanging += new EventHandler(OnDisplaySettingsChanging);
+
+                    return screens;
                 }
- 
-                return screens;
             }
+        }
+
+        private static void EnsureDisplayEventsHooked() {
+            if (displayEventsHooked) {
+                return;
+            }
+
+            SystemEvents.DisplaySettingsChanging += new EventHandler(OnDisplaySettingsChanging);
+            SystemEvents.DisplaySettingsChanged += new EventHandler(OnDisplaySettingsChanged);
+            displayEventsHooked = true;
         }
         
         /// <include file='doc\Screen.uex' path='docs/doc[@for="Screen.BitsPerPixel"]/*' />
@@ -504,15 +520,18 @@ namespace WGestures.Common.OsSpecific.Windows
         ///     invalidate our cache.
         /// </devdoc>
         private static void OnDisplaySettingsChanging(object sender, EventArgs e) {
- 
-            // Now that we've responded to this event, we don't need it again until
-            // someone re-queries. We will re-add the event at that time.
-            //
-            SystemEvents.DisplaySettingsChanging -= new EventHandler(OnDisplaySettingsChanging);
- 
-            // Display settings changed, so the set of screens we have is invalid.
-            //
-            screens = null;
+            InvalidateScreenCache();
+        }
+
+        private static void OnDisplaySettingsChanged(object sender, EventArgs e) {
+            InvalidateScreenCache();
+            Interlocked.Increment(ref desktopChangedCount);
+        }
+
+        internal static void InvalidateScreenCache() {
+            lock (syncLock) {
+                screens = null;
+            }
         }
  
         /// <devdoc>

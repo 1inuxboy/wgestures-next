@@ -93,7 +93,8 @@ namespace WGestures.View.Impl.Windows
         Rectangle _screenWorkingArea = System.Windows.Forms.Screen.PrimaryScreen != null
             ? System.Windows.Forms.Screen.PrimaryScreen.WorkingArea
             : Native.GetScreenBounds();
-        float _dpiFactor = Native.GetScreenDpi() / 96.0f;
+        float _dpiFactor = DpiHelper.GetPrimaryDpiFactor();
+        private volatile bool _displaySettingsDirty;
 
         CanvasWindow _canvasWindow;
         DiBitmap _canvasBuf;
@@ -155,11 +156,55 @@ namespace WGestures.View.Impl.Windows
 
         private void SystemDisplaySettingsChanged(object sender, EventArgs e)
         {
-            _screenBounds = Native.GetScreenBounds();
-            _canvasBuf = new DiBitmap(_screenBounds.Size);
-            _dpiFactor = Native.GetScreenDpi() / 96.0f;
+            _displaySettingsDirty = true;
+        }
 
-            
+        public static float CalculateStrokeWidthBase(float dpiFactor)
+        {
+            return 2f * DpiHelper.ClampDpiFactor(dpiFactor) + 1f;
+        }
+
+        public static float CalculateLabelFontSize(float baseFontSize, float dpiFactor)
+        {
+            if (baseFontSize <= 0f) baseFontSize = 40f;
+            return baseFontSize * DpiHelper.ClampDpiFactor(dpiFactor);
+        }
+
+        private void ApplyDpiFactor(float dpiFactor)
+        {
+            var clamped = DpiHelper.ClampDpiFactor(dpiFactor);
+            if (Math.Abs(_dpiFactor - clamped) < 0.001f && _mainPen != null)
+            {
+                return;
+            }
+
+            _dpiFactor = clamped;
+            UpdatePenWidthsForDpi();
+        }
+
+        private void UpdatePenWidthsForDpi()
+        {
+            if (_mainPen == null) return;
+
+            var widthBase = CalculateStrokeWidthBase(_dpiFactor);
+            _mainPen.Width = widthBase;
+            _middleBtnPen.Width = widthBase;
+            _xBtnPen.Width = widthBase;
+            _alternativePen.Width = widthBase;
+            _borderPen.Width = widthBase + 4f;
+            _dirtyMarkerPen.Width = _borderPen.Width * 1.5f;
+        }
+
+        private void ReplaceCanvasBuffer(Size size)
+        {
+            if (size.Width <= 0 || size.Height <= 0) return;
+
+            var oldBuf = _canvasBuf;
+            _canvasBuf = new DiBitmap(size);
+            if (oldBuf != null)
+            {
+                oldBuf.Dispose();
+            }
         }
 
         private void InitDefaultProperties()
@@ -170,7 +215,7 @@ namespace WGestures.View.Impl.Windows
             ViewFadeOut = true;
 
 
-            var widthBase = 2 * _dpiFactor + 1;
+            var widthBase = CalculateStrokeWidthBase(_dpiFactor);
 
             #region init pens
             _mainPen = new Pen(Color.FromArgb(255, 50, 200, 100), widthBase) { EndCap = LineCap.Round, StartCap = LineCap.Round, LineJoin = LineJoin.Round};
@@ -202,6 +247,7 @@ namespace WGestures.View.Impl.Windows
 
             _screenBounds = Screen.GetBoundsOrFallback(args.Location);
             _screenWorkingArea = Screen.GetWorkingAreaOrFallback(args.Location);
+            ApplyDpiFactor(DpiHelper.GetDpiFactorForPoint(args.Location));
            
             _prevPoint = args.Location;//ToUpLeftCoord(args.Location);
             _pointCount = 1;
@@ -390,9 +436,10 @@ namespace WGestures.View.Impl.Windows
             Debug.WriteLine("BeginView");
             StopFadeout();
 
-            if (_canvasBuf.Size != _screenBounds.Size)
+            if (_displaySettingsDirty || _canvasBuf == null || _canvasBuf.Size != _screenBounds.Size)
             {
-                _canvasBuf = new DiBitmap(_screenBounds.Size);
+                _displaySettingsDirty = false;
+                ReplaceCanvasBuffer(_screenBounds.Size);
             }
             _canvasOpacity = 255;
             _canvasWindow.Bounds = _screenBounds;
@@ -630,13 +677,14 @@ namespace WGestures.View.Impl.Windows
 
             _lastLabelRect = _labelRect;
 
+            var fontSize = CalculateLabelFontSize(_labelFont.Size, _dpiFactor);
             _labelPath.Reset();
-            _labelPath.AddString(_labelText, _labelFont.FontFamily, 0, _labelFont.Size * _dpiFactor, PointF.Empty, StringFormat.GenericDefault);
+            _labelPath.AddString(_labelText, _labelFont.FontFamily, 0, fontSize, PointF.Empty, StringFormat.GenericDefault);
             var measuredRect = _labelPath.GetBounds();
             var msgPos = CalculateLabelPosition(_screenBounds, _screenWorkingArea, measuredRect.Size, _dpiFactor);
 
             _labelPath.Reset();
-            _labelPath.AddString(_labelText, _labelFont.FontFamily, 0, _labelFont.Size * _dpiFactor, msgPos, StringFormat.GenericDefault);
+            _labelPath.AddString(_labelText, _labelFont.FontFamily, 0, fontSize, msgPos, StringFormat.GenericDefault);
 
             _labelRect = RectangleF.Inflate(_labelPath.GetBounds(), 25 * _dpiFactor, 15 * _dpiFactor);
         }
@@ -756,17 +804,12 @@ namespace WGestures.View.Impl.Windows
             #endregion
 
             #region dispose pens
-            _mainPen.Dispose();
-            _middleBtnPen.Dispose();
-            _borderPen.Dispose();
-            _alternativePen.Dispose();
-
-            //_shadowPen.Dispose();
-            
-            //_shadowPen = null;
-           
-
-            _dirtyMarkerPen.Dispose();
+            if (_mainPen != null) _mainPen.Dispose();
+            if (_middleBtnPen != null) _middleBtnPen.Dispose();
+            if (_xBtnPen != null) _xBtnPen.Dispose();
+            if (_borderPen != null) _borderPen.Dispose();
+            if (_alternativePen != null) _alternativePen.Dispose();
+            if (_dirtyMarkerPen != null) _dirtyMarkerPen.Dispose();
             #endregion
 
             if (_canvasBuf != null)
@@ -809,6 +852,7 @@ namespace WGestures.View.Impl.Windows
             }
 
             SystemEvents.DisplaySettingsChanged -= SystemDisplaySettingsChanged;
+            SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
 
 
             Debug.WriteLine("Dispose");

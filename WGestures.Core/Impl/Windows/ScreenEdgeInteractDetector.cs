@@ -78,11 +78,11 @@ namespace WGestures.Core.Impl.Windows
                 return;
             }
 
-            var screenBounds = Common.OsSpecific.Windows.Screen.ScreenBoundsFromPoint(e.Pos);
-            if (screenBounds == null) return;
-            _screenBounds = screenBounds.Value;
+            var screenBounds = Common.OsSpecific.Windows.Screen.GetBoundsOrFallback(e.Pos);
+            if (screenBounds.IsEmpty) return;
+            _screenBounds = screenBounds;
           
-            _dpiScale = (Native.GetScreenDpi() / 96.0f);
+            _dpiScale = DpiHelper.GetDpiFactorForPoint(e.Pos);
 
             //convert pos to cursor screen coord
             var posOnCursorScreen = new Point(e.X - _screenBounds.X, e.Y - _screenBounds.Y);
