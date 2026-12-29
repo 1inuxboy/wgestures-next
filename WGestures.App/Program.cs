@@ -40,17 +40,19 @@ namespace WGestures.App
         static NotifyIcon trayIcon;
         static GlobalHotKeyManager hotkeyMgr;
         static TimedPauseController timedPauseController;
+        static ElevatedWindowHintCoordinator elevatedWindowHintCoordinator;
         static SynchronizationContext uiSyncContext;
         
         //for adding hotkey
         static MenuItem menuItem_pause;
+        static MenuItem menuItem_elevatedAutoStart;
 
         [STAThread]
         static void Main(string[] args)
         {
             Debug.Listeners.Add(new DetailedConsoleListener());
 
-            if (IsDuplicateInstance())
+            if (IsDuplicateInstance(ElevationHelper.HasWaitForRestartArg(args)))
             {
                 //让主实例打开`设置`
                 PostIpcCmd("ShowSettings");
@@ -161,16 +163,46 @@ namespace WGestures.App
             }, maxStackSize: 1) {Name = "Parser线程", Priority = ThreadPriority.Highest, IsBackground = false}.Start();
         }
 
-        static bool IsDuplicateInstance()
+        static bool IsDuplicateInstance(bool waitForRelease = false)
         {
-            bool createdNew;
-            mutext = new Mutex(true, Constants.Identifier, out createdNew);
-            if (!createdNew)
+            const int maxAttempts = 50;
+            var attempts = waitForRelease ? maxAttempts : 1;
+
+            for (var i = 0; i < attempts; i++)
+            {
+                bool createdNew;
+                var candidate = new Mutex(true, Constants.Identifier, out createdNew);
+                if (createdNew)
+                {
+                    mutext = candidate;
+                    return false;
+                }
+
+                candidate.Close();
+                if (i + 1 < attempts)
+                {
+                    Thread.Sleep(100);
+                }
+            }
+
+            return true;
+        }
+
+        static void ReleaseSingleInstanceMutex()
+        {
+            if (mutext == null) return;
+            try
+            {
+                mutext.ReleaseMutex();
+            }
+            catch
+            {
+            }
+            finally
             {
                 mutext.Close();
-                return true;
+                mutext = null;
             }
-            return false;
         }
 
         static void ShowFatalError(Exception e)
@@ -300,6 +332,13 @@ namespace WGestures.App
             pathTracker.RequestPauseResume += paused => menuItem_pause_Click(null,EventArgs.Empty);
             pathTracker.EnableWindowsKeyGesturing = config.Get(ConfigKeys.EnableWindowsKeyGesturing, false);
             pathTracker.RequestShowHideTray += ToggleTrayIconVisibility ;
+
+            elevatedWindowHintCoordinator = new ElevatedWindowHintCoordinator(
+                ElevationHelper.IsCurrentProcessElevated,
+                () => config == null || config.Get(ConfigKeys.ShowElevatedWindowHint, true),
+                pid => pid != 0 ? ElevationHelper.IsProcessElevated(pid) : ElevationHelper.IsForegroundWindowElevated(),
+                ShowElevatedWindowHintBalloon);
+            pathTracker.PathStart += PathTracker_PathStartForElevationHint;
             
 #endregion
 
@@ -452,9 +491,119 @@ namespace WGestures.App
         static void menuItem_restart_Click(object sender, EventArgs eventArgs)
         {
             gestureParser.Stop();
+            ReleaseSingleInstanceMutex();
             Application.ExitThread();
             trayIcon.Dispose();
-            Process.Start(Application.ExecutablePath);
+            Process.Start(Application.ExecutablePath, ElevationHelper.WaitForRestartArg);
+        }
+
+        static void menuItem_restartAsAdmin_Click(object sender, EventArgs eventArgs)
+        {
+            RestartAsAdministrator();
+        }
+
+        static void RestartAsAdministrator()
+        {
+            string errorMessage;
+            var result = ElevationHelper.TryRestartAsAdministrator(Application.ExecutablePath, out errorMessage);
+            if (result == ElevationRestartResult.Started)
+            {
+                ReleaseSingleInstanceMutex();
+                gestureParser.Stop();
+                Application.ExitThread();
+                if (trayIcon != null) trayIcon.Dispose();
+                return;
+            }
+
+            if (result == ElevationRestartResult.Failed && !string.IsNullOrWhiteSpace(errorMessage))
+            {
+                MessageBox.Show(
+                    "以管理员身份重启失败：" + errorMessage,
+                    Application.ProductName,
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        }
+
+        static void menuItem_elevatedAutoStart_Click(object sender, EventArgs eventArgs)
+        {
+            if (!ElevationHelper.IsCurrentProcessElevated())
+            {
+                var choice = MessageBox.Show(
+                    "配置「高权限开机自启（计划任务）」需要管理员权限。\n\n是否现在以管理员身份重启 WGestures？",
+                    Application.ProductName,
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
+                if (choice == DialogResult.Yes)
+                {
+                    RestartAsAdministrator();
+                }
+                return;
+            }
+
+            var currentlyRegistered = ElevationHelper.IsElevatedAutoStartRegistered();
+            string errorMessage;
+            if (currentlyRegistered)
+            {
+                if (ElevationHelper.UnregisterElevatedAutoStart(out errorMessage))
+                {
+                    if (menuItem_elevatedAutoStart != null) menuItem_elevatedAutoStart.Checked = false;
+                    if (trayIcon != null && trayIcon.Visible)
+                    {
+                        trayIcon.ShowBalloonTip(3000, Application.ProductName, "已取消高权限开机自启（计划任务）", ToolTipIcon.Info);
+                    }
+                }
+                else
+                {
+                    MessageBox.Show("取消高权限开机自启失败：" + errorMessage, Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            else
+            {
+                if (ElevationHelper.RegisterElevatedAutoStart(Application.ExecutablePath, out errorMessage))
+                {
+                    try { AutoStarter.Unregister(Constants.Identifier); } catch { }
+                    if (menuItem_elevatedAutoStart != null) menuItem_elevatedAutoStart.Checked = true;
+                    if (trayIcon != null && trayIcon.Visible)
+                    {
+                        trayIcon.ShowBalloonTip(4000, Application.ProductName, "已开启高权限开机自启（计划任务，开机免 UAC 弹窗）", ToolTipIcon.Info);
+                    }
+                }
+                else
+                {
+                    MessageBox.Show("开启高权限开机自启失败：" + errorMessage, Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+        }
+
+        static void PathTracker_PathStartForElevationHint(PathEventArgs args)
+        {
+            if (elevatedWindowHintCoordinator == null || args == null || args.Context == null) return;
+            elevatedWindowHintCoordinator.TryNotifyIfElevatedTarget(args.Context.ProcId);
+        }
+
+        static void ShowElevatedWindowHintBalloon()
+        {
+            Action show = () =>
+            {
+                if (trayIcon != null && trayIcon.Visible)
+                {
+                    trayIcon.ShowBalloonTip(
+                        6000,
+                        Application.ProductName,
+                        ElevationHelper.ElevatedWindowHintMessage,
+                        ToolTipIcon.Info);
+                }
+            };
+
+            if (uiSyncContext != null && SynchronizationContext.Current != uiSyncContext)
+            {
+                uiSyncContext.Post(_ => show(), null);
+            }
+            else
+            {
+                show();
+            }
         }
 
         static void menuItem_exit_Click(object sender, EventArgs e)
@@ -554,6 +703,12 @@ namespace WGestures.App
         //用配置信息去同步自启动
         static void SyncAutoStartState()
         {
+            if (ElevationHelper.IsElevatedAutoStartRegistered())
+            {
+                try { AutoStarter.Unregister(Constants.Identifier); } catch { }
+                return;
+            }
+
             var conf = config.Get<bool>(ConfigKeys.AutoStart);
 
             try
@@ -655,6 +810,24 @@ namespace WGestures.App
             var menuItem_restart = new MenuItem() { Text = "重新启动" };
             menuItem_restart.Click += menuItem_restart_Click;
 
+            var isElevated = ElevationHelper.IsCurrentProcessElevated();
+            MenuItem menuItem_elevationEntry;
+            if (isElevated)
+            {
+                menuItem_elevationEntry = new MenuItem("当前状态: 管理员权限") { Enabled = false, Checked = true };
+            }
+            else
+            {
+                menuItem_elevationEntry = new MenuItem("以管理员身份重启 (用于高权限窗口)");
+                menuItem_elevationEntry.Click += menuItem_restartAsAdmin_Click;
+            }
+
+            menuItem_elevatedAutoStart = new MenuItem("高权限开机自启 (计划任务)")
+            {
+                Checked = ElevationHelper.IsElevatedAutoStartRegistered()
+            };
+            menuItem_elevatedAutoStart.Click += menuItem_elevatedAutoStart_Click;
+
             var menuItem_settings = new MenuItem() { Text = "设置" };
             menuItem_settings.Click += menuItem_settings_Click;
 
@@ -672,6 +845,8 @@ namespace WGestures.App
                 menuItem_tempPause,
                 new MenuItem("-"),
                 menuItem_restart,
+                menuItem_elevationEntry,
+                menuItem_elevatedAutoStart,
                 new MenuItem("-"),
                 menuItem_settings,
                 menuItem_showQuickStart,
@@ -713,6 +888,7 @@ namespace WGestures.App
 
             var hotKeyStr = GetPauseResumeHotkeyString();
             hotKeyStr = string.IsNullOrEmpty(hotKeyStr) ? "" : string.Format("({0})", hotKeyStr);
+            var adminSuffix = ElevationHelper.IsCurrentProcessElevated() ? " [管理员]" : "";
             if (gestureParser.IsPaused)
             {
                 var resumeAt = timedPauseController != null ? timedPauseController.ResumeAtUtc : null;
@@ -720,19 +896,19 @@ namespace WGestures.App
                 {
                     var localTime = resumeAt.Value.ToLocalTime().ToString("HH:mm");
                     menuItem_pause.Text = string.Format("继续 (至 {0}) {1}", localTime, hotKeyStr).TrimEnd();
-                    trayIcon.Text = string.Format("{0} (已暂停至 {1})", Application.ProductName, localTime);
+                    trayIcon.Text = string.Format("{0} (已暂停至 {1}){2}", Application.ProductName, localTime, adminSuffix);
                 }
                 else
                 {
                     menuItem_pause.Text = ("继续 " + hotKeyStr).TrimEnd();
-                    trayIcon.Text = Application.ProductName + " " + Application.ProductVersion + " (已暂停)";
+                    trayIcon.Text = Application.ProductName + " " + Application.ProductVersion + " (已暂停)" + adminSuffix;
                 }
                 trayIcon.Icon = Resources.trayIcon_bw;
             }
             else
             {
                 menuItem_pause.Text = ("暂停 " + hotKeyStr).TrimEnd();
-                trayIcon.Text = Application.ProductName + " " + Application.ProductVersion;
+                trayIcon.Text = Application.ProductName + " " + Application.ProductVersion + adminSuffix;
                 trayIcon.Icon = Resources.trayIcon;
             }
         }
@@ -765,7 +941,7 @@ namespace WGestures.App
             }
             finally
             {
-                mutext.ReleaseMutex();
+                ReleaseSingleInstanceMutex();
                 Environment.Exit(1);
             }
         }

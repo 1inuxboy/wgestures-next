@@ -42,5 +42,6 @@ namespace WGestures.App
 
         public const string PauseResumeHotKey = "PauseResumeHotKey";
         public const string EnableWindowsKeyGesturing = "EnableWindowsKeyGesturing";
+        public const string ShowElevatedWindowHint = "ShowElevatedWindowHint";
     }
 }
