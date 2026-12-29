@@ -137,8 +137,17 @@ namespace WGestures.App.Gui.Windows
 
                 try
                 {
-                    if (value) AutoStarter.Register(Constants.Identifier, Application.ExecutablePath);
-                    else AutoStarter.Unregister(Constants.Identifier);
+                    if (value)
+                    {
+                        if (!ElevationHelper.IsElevatedAutoStartRegistered())
+                        {
+                            AutoStarter.Register(Constants.Identifier, Application.ExecutablePath);
+                        }
+                    }
+                    else
+                    {
+                        AutoStarter.Unregister(Constants.Identifier);
+                    }
 
                     _config.Set(ConfigKeys.AutoStart, value);
                 }

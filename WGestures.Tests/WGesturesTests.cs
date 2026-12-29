@@ -220,7 +220,7 @@ namespace WGestures.Tests
             var orca = new ExeApp
             {
                 Name = "Orca",
-                ExecutablePath = @"c:\\users\\administrator\\appdata\local\programs\orca\orca.exe",
+                ExecutablePath = @"c:\\users\\testuser\\appdata\local\programs\orca\orca.exe",
                 MatchByProcessName = false
             };
             var apps = new Dictionary<string, ExeApp>
@@ -229,7 +229,7 @@ namespace WGestures.Tests
             };
 
             Assert.True(AppPathMatcher.TryMatch(
-                @"C:\Users\Administrator\AppData\Local\Programs\orca\orca.exe",
+                @"C:\Users\TestUser\AppData\Local\Programs\orca\orca.exe",
                 apps, out var found));
             Assert.Same(orca, found);
         }
