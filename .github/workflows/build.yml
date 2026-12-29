@@ -2,8 +2,15 @@ name: Build Portable WGestures Next
 
 on:
   push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -27,22 +34,69 @@ jobs:
       - name: Run unit tests
         run: dotnet test WGestures.sln -c Release --no-build --verbosity normal
 
-      - name: Package portable ZIP
+      - name: Package portable ZIP and SHA256SUMS
         shell: pwsh
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
           $releaseDir = "WGestures.App/bin/Release"
           $stageDir = "artifacts/WGestures-Next"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
           Copy-Item -Path "$releaseDir/*" -Destination $stageDir -Recurse -Force
+          Copy-Item -Path "LICENSE" -Destination "$stageDir/LICENSE" -Force
           Get-ChildItem -Path $stageDir -Recurse -Include *.pdb,*.xml,*.dylib,*.so | Remove-Item -Force -ErrorAction SilentlyContinue
 
-          New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
-          Compress-Archive -Path "$stageDir/*" -DestinationPath "artifacts/WGestures-Next-portable-win.zip" -Force
+          $zipName = if ($env:IS_TAG -eq "true") { "WGestures-Next-$($env:TAG_NAME)-portable-win.zip" } else { "WGestures-Next-portable-win.zip" }
+          $zipPath = "artifacts/release/$zipName"
+          $sumsPath = "artifacts/release/SHA256SUMS.txt"
+
+          New-Item -ItemType Directory -Force -Path "artifacts/release" | Out-Null
+          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path $sumsPath -Encoding utf8NoBOM
+
+          Write-Host "Packaged: $zipPath"
+          Get-Content $sumsPath
 
       - name: Upload portable artifact
         uses: actions/upload-artifact@v4
         with:
           name: WGestures-Next-portable-win
-          path: artifacts/WGestures-Next-portable-win.zip
+          path: |
+            artifacts/release/*.zip
+            artifacts/release/SHA256SUMS.txt
           if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download portable artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: WGestures-Next-portable-win
+          path: release-assets
+
+      - name: Verify release assets
+        shell: bash
+        run: |
+          ls -la release-assets
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
