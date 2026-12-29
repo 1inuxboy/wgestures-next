@@ -1,4 +1,7 @@
-﻿using System;
+﻿// WGestures Next — Modified 2026-12-29: Added ZIP backup export/restore UI controls.
+// Based on WGestures by YingDev (GNU GPL v2.0, see LICENSE).
+
+using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows.Forms;

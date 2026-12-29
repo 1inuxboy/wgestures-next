@@ -72,6 +72,24 @@ namespace WGestures.App.Gui.Windows
             };
         }
 
+        private bool _isUpdatingTriggerCheckboxes;
+
+        private void SyncTriggerButtonCheckboxes()
+        {
+            _isUpdatingTriggerCheckboxes = true;
+            try
+            {
+                var gestBtns = Controller.PathTrackerTriggerButton;
+                check_gestBtn_Right.Checked = (gestBtns & GestureTriggerButton.Right) != 0;
+                check_gestBtn_Middle.Checked = (gestBtns & GestureTriggerButton.Middle) != 0;
+                check_gestBtn_X.Checked = (gestBtns & GestureTriggerButton.X) != 0;
+            }
+            finally
+            {
+                _isUpdatingTriggerCheckboxes = false;
+            }
+        }
+
         private void InitControlValues()
         {
             #region tab options
@@ -79,19 +97,7 @@ namespace WGestures.App.Gui.Windows
 
             lb_Version.Text = Application.ProductVersion;
 
-            var gestBtns = Controller.PathTrackerTriggerButton;
-            if((gestBtns & GestureTriggerButton.Right) != 0)
-            {
-                check_gestBtn_Right.Checked = true;
-            }
-            if ((gestBtns & GestureTriggerButton.Middle) != 0)
-            {
-                check_gestBtn_Middle.Checked = true;
-            }
-            if ((gestBtns & GestureTriggerButton.X) != 0)
-            {
-                check_gestBtn_X.Checked = true;
-            }
+            SyncTriggerButtonCheckboxes();
 
             #endregion
 
@@ -313,15 +319,11 @@ namespace WGestures.App.Gui.Windows
 
                 try
                 {
-                    // 先校验 ZIP 备份文件，通过后再保存当前活动文件并执行恢复
+                    // 先校验 ZIP 备份文件；不预先覆写活动文件，避免预保存半写风险
                     ConfigBackupService.ValidateZipBackup(
                         openDialog.FileName,
                         AppSettings.ConfigFileVersion,
                         AppSettings.GesturesFileVersion);
-
-                    ApplyListAppsOrder();
-                    Controller.IntentStore.Save();
-                    Controller.Config.Save();
 
                     ZipRestoreResult restoreResult;
                     SuspendDrawingControl.SuspendDrawing(this);
@@ -332,7 +334,12 @@ namespace WGestures.App.Gui.Windows
                         {
                             if (listApps.Items.Count > 0) LoadApps();
                             LoadHotCornerCommands();
+                            SyncTriggerButtonCheckboxes();
                             settingsFormControllerBindingSource.ResetBindings(false);
+                            foreach (Binding binding in lb_pause_shortcut.DataBindings)
+                            {
+                                binding.ReadValue();
+                            }
                         }
                         catch (Exception refreshEx)
                         {
@@ -1400,6 +1407,8 @@ namespace WGestures.App.Gui.Windows
 
         private void check_gestBtns_checkedChanged(object sender, EventArgs e)
         {
+            if (_isUpdatingTriggerCheckboxes) return;
+
             var gestBtns = Controller.PathTrackerTriggerButton;
             var checkbox = sender as CheckBox;
 

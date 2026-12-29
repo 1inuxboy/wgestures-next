@@ -156,6 +156,27 @@ namespace WGestures.Core.Persistence.Impl
             
         }
 
+        public JsonGestureIntentStore CreateDeepSnapshot()
+        {
+            using (var ms = new MemoryStream())
+            {
+                using (var sw = new StreamWriter(ms, new System.Text.UTF8Encoding(false), 4096, leaveOpen: true))
+                using (var writer = new JsonTextWriter(sw))
+                {
+                    ser.Serialize(writer, new SerializeWrapper
+                    {
+                        Apps = Apps,
+                        FileVersion = FileVersion,
+                        Global = GlobalApp,
+                        HotCornerCommands = HotCornerCommands
+                    });
+                }
+
+                ms.Position = 0;
+                return new JsonGestureIntentStore(ms, closeStream: false, fileVersion: FileVersion);
+            }
+        }
+
         private void Serialize()
         {
             using (var fs = new StreamWriter(jsonPath))

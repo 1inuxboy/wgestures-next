@@ -152,6 +152,45 @@ namespace WGestures.Tests
         }
 
         [Fact]
+        public void ElevatedWindowHintCoordinator_AsyncAckFailure_ResetsOpportunityForNextTrigger()
+        {
+            Action<bool> pendingAck = null;
+            var dispatchCount = 0;
+
+            var coordinator = new ElevatedWindowHintCoordinator(
+                isCurrentProcessElevated: () => false,
+                isHintEnabled: () => true,
+                canShowHint: () => true,
+                isTargetProcessElevated: pid => pid == 4242,
+                showHintWithAck: onCompleted =>
+                {
+                    dispatchCount++;
+                    pendingAck = onCompleted;
+                    return true;
+                });
+
+            // First async dispatch claims slot while UI callback is in flight
+            Assert.True(coordinator.TryNotifyIfElevatedTarget(4242));
+            Assert.True(coordinator.HasShownInSession);
+            Assert.Equal(1, dispatchCount);
+            Assert.NotNull(pendingAck);
+
+            // Simulate tray hidden or UI callback failure on UI thread -> releases slot
+            pendingAck(false);
+            Assert.False(coordinator.HasShownInSession);
+
+            // Next trigger succeeds and UI callback confirms shown
+            Assert.True(coordinator.TryNotifyIfElevatedTarget(4242));
+            Assert.Equal(2, dispatchCount);
+            pendingAck(true);
+            Assert.True(coordinator.HasShownInSession);
+
+            // Subsequent trigger does not fire again
+            Assert.False(coordinator.TryNotifyIfElevatedTarget(4242));
+            Assert.Equal(2, dispatchCount);
+        }
+
+        [Fact]
         public void EvaluateProcessElevationResult_HandlesElevatedNormalAndAccessDeniedCases()
         {
             Assert.True(ElevationHelper.EvaluateProcessElevationResult(

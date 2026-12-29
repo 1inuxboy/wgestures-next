@@ -439,7 +439,7 @@ namespace WGestures.App
         private readonly Func<bool> _isHintEnabled;
         private readonly Func<bool> _canShowHint;
         private readonly Func<uint, bool> _isTargetProcessElevated;
-        private readonly Func<bool> _showHintAction;
+        private readonly Func<Action<bool>, bool> _showHintWithAck;
         private int _hasShownInSession;
 
         public bool HasShownInSession => Volatile.Read(ref _hasShownInSession) != 0;
@@ -454,7 +454,14 @@ namespace WGestures.App
                 isHintEnabled,
                 () => true,
                 isTargetProcessElevated,
-                showHintAction == null ? (Func<bool>)null : () => { showHintAction(); return true; })
+                showHintAction == null
+                    ? (Func<Action<bool>, bool>)null
+                    : onCompleted =>
+                    {
+                        showHintAction();
+                        onCompleted(true);
+                        return true;
+                    })
         {
         }
 
@@ -464,12 +471,34 @@ namespace WGestures.App
             Func<bool> canShowHint,
             Func<uint, bool> isTargetProcessElevated,
             Func<bool> showHintAction)
+            : this(
+                isCurrentProcessElevated,
+                isHintEnabled,
+                canShowHint,
+                isTargetProcessElevated,
+                showHintAction == null
+                    ? (Func<Action<bool>, bool>)null
+                    : onCompleted =>
+                    {
+                        var ok = showHintAction();
+                        onCompleted(ok);
+                        return ok;
+                    })
+        {
+        }
+
+        public ElevatedWindowHintCoordinator(
+            Func<bool> isCurrentProcessElevated,
+            Func<bool> isHintEnabled,
+            Func<bool> canShowHint,
+            Func<uint, bool> isTargetProcessElevated,
+            Func<Action<bool>, bool> showHintWithAck)
         {
             _isCurrentProcessElevated = isCurrentProcessElevated ?? throw new ArgumentNullException(nameof(isCurrentProcessElevated));
             _isHintEnabled = isHintEnabled ?? throw new ArgumentNullException(nameof(isHintEnabled));
             _canShowHint = canShowHint ?? throw new ArgumentNullException(nameof(canShowHint));
             _isTargetProcessElevated = isTargetProcessElevated ?? throw new ArgumentNullException(nameof(isTargetProcessElevated));
-            _showHintAction = showHintAction ?? throw new ArgumentNullException(nameof(showHintAction));
+            _showHintWithAck = showHintWithAck ?? throw new ArgumentNullException(nameof(showHintWithAck));
         }
 
         public bool TryNotifyIfElevatedTarget(uint targetProcessId)
@@ -506,20 +535,29 @@ namespace WGestures.App
                     return false;
                 }
 
-                bool shown;
+                var ackResetCalled = 0;
+                Action<bool> onCompleted = actuallyShown =>
+                {
+                    if (!actuallyShown && Interlocked.CompareExchange(ref ackResetCalled, 1, 0) == 0)
+                    {
+                        Interlocked.Exchange(ref _hasShownInSession, 0);
+                    }
+                };
+
+                bool dispatched;
                 try
                 {
-                    shown = _showHintAction();
+                    dispatched = _showHintWithAck(onCompleted);
                 }
                 catch
                 {
-                    Interlocked.Exchange(ref _hasShownInSession, 0);
+                    onCompleted(false);
                     return false;
                 }
 
-                if (!shown)
+                if (!dispatched)
                 {
-                    Interlocked.Exchange(ref _hasShownInSession, 0);
+                    onCompleted(false);
                     return false;
                 }
 

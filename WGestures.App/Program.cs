@@ -45,7 +45,9 @@ namespace WGestures.App
         static TimedPauseController timedPauseController;
         static ElevatedWindowHintCoordinator elevatedWindowHintCoordinator;
         static SynchronizationContext uiSyncContext;
+        static Thread parserThread;
         static volatile bool isExiting;
+        static volatile bool isDisposed;
         static readonly object ipcSync = new object();
         static System.IO.Pipes.NamedPipeServerStream activeIpcServer;
         static volatile bool ipcStopping;
@@ -64,9 +66,14 @@ namespace WGestures.App
 
             if (isRestartHandoff)
             {
-                if (hasWaitPid)
+                if (hasWaitPid && !ElevationHelper.WaitForProcessExit(waitPid, ElevationHelper.DefaultRestartWaitTimeoutMs))
                 {
-                    ElevationHelper.WaitForProcessExit(waitPid, ElevationHelper.DefaultRestartWaitTimeoutMs);
+                    MessageBox.Show(
+                        "等待旧的 WGestures 实例退出超时，请先关闭旧实例后重试。",
+                        Application.ProductName,
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
                 }
 
                 if (IsDuplicateInstance(waitForRelease: true))
@@ -243,7 +250,7 @@ namespace WGestures.App
 
         static void StartParserThread()
         {
-            new Thread(() =>
+            parserThread = new Thread(() =>
             {
 #if DEBUG
                 gestureParser.Start();
@@ -257,7 +264,8 @@ namespace WGestures.App
                     ShowFatalError(e);
                 }
 #endif
-            }, maxStackSize: 1) {Name = "Parser线程", Priority = ThreadPriority.Highest, IsBackground = false}.Start();
+            }, maxStackSize: 1) {Name = "Parser线程", Priority = ThreadPriority.Highest, IsBackground = false};
+            parserThread.Start();
         }
 
         static bool IsDuplicateInstance(bool waitForRelease = false)
@@ -600,12 +608,19 @@ namespace WGestures.App
             TogglePause();
         }
 
-        static void PrepareForRestartExit()
+        static void BeginGracefulExit()
         {
             isExiting = true;
             StopIpcPipe();
             try { if (gestureParser != null) gestureParser.Stop(); } catch { }
-            try { if (hotkeyMgr != null) hotkeyMgr.Dispose(); } catch { }
+            try
+            {
+                if (parserThread != null && parserThread.IsAlive && Thread.CurrentThread != parserThread)
+                {
+                    parserThread.Join(3000);
+                }
+            }
+            catch { }
             try
             {
                 if (trayIcon != null)
@@ -616,7 +631,9 @@ namespace WGestures.App
                 }
             }
             catch { }
-            ReleaseSingleInstanceMutex();
+            // Do not dispose hotkeyMgr or release single-instance Mutex here:
+            // Application.ExitThread() unwinds to Main()'s finally { Dispose(); },
+            // which disposes componentsToDispose (including hotkeyMgr) once and releases Mutex last.
             Application.ExitThread();
         }
 
@@ -626,7 +643,7 @@ namespace WGestures.App
             {
                 var args = ElevationHelper.BuildWaitForRestartArguments(Process.GetCurrentProcess().Id);
                 Process.Start(Application.ExecutablePath, args);
-                PrepareForRestartExit();
+                BeginGracefulExit();
             }
             catch (Exception ex)
             {
@@ -652,7 +669,7 @@ namespace WGestures.App
                 out errorMessage);
             if (result == ElevationRestartResult.Started)
             {
-                PrepareForRestartExit();
+                BeginGracefulExit();
                 return;
             }
 
@@ -679,7 +696,7 @@ namespace WGestures.App
             }
         }
 
-        static bool ShowElevatedWindowHintBalloon()
+        static bool ShowElevatedWindowHintBalloon(Action<bool> onCompleted)
         {
             if (isExiting || trayIcon == null || !trayIcon.Visible)
             {
@@ -688,6 +705,7 @@ namespace WGestures.App
 
             Action show = () =>
             {
+                var shown = false;
                 try
                 {
                     if (!isExiting && trayIcon != null && trayIcon.Visible)
@@ -697,11 +715,17 @@ namespace WGestures.App
                             Application.ProductName,
                             ElevationHelper.ElevatedWindowHintMessage,
                             ToolTipIcon.Info);
+                        shown = true;
                     }
                 }
                 catch
                 {
                     // Ignore tray/UI disposal races during exit or icon hide.
+                    shown = false;
+                }
+                finally
+                {
+                    try { onCompleted?.Invoke(shown); } catch { }
                 }
             };
 
@@ -726,11 +750,7 @@ namespace WGestures.App
 
         static void menuItem_exit_Click(object sender, EventArgs e)
         {
-            isExiting = true;
-            StopIpcPipe();
-            gestureParser.Stop();
-            Application.ExitThread();
-            if (trayIcon != null) trayIcon.Dispose();
+            BeginGracefulExit();
         }
 
 
@@ -1036,22 +1056,49 @@ namespace WGestures.App
 
         static void Dispose()
         {
+            if (isDisposed) return;
+            isDisposed = true;
             isExiting = true;
             StopIpcPipe();
             try
             {
+                try { if (gestureParser != null) gestureParser.Stop(); } catch { }
+                try
+                {
+                    if (parserThread != null && parserThread.IsAlive && Thread.CurrentThread != parserThread)
+                    {
+                        parserThread.Join(3000);
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (trayIcon != null)
+                    {
+                        trayIcon.Visible = false;
+                        trayIcon.Dispose();
+                        trayIcon = null;
+                    }
+                }
+                catch { }
+
                 foreach (var disposable in componentsToDispose)
                 {
-                    if (disposable != null) disposable.Dispose();
+                    if (disposable != null)
+                    {
+                        try { disposable.Dispose(); } catch { }
+                    }
                 }
 
                 componentsToDispose.Clear();
+                hotkeyMgr = null;
                 Resources.ResourceManager.ReleaseAllResources();
             }
             finally
             {
                 ReleaseSingleInstanceMutex();
-                Environment.Exit(1);
+                Environment.Exit(0);
             }
         }
     }

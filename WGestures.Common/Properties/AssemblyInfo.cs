@@ -1,4 +1,6 @@
-﻿using System.Reflection;
+﻿// WGestures Next — Modified 2026-12-29: Exposed internals to WGestures.Tests for regression testing. (GNU GPL v2.0)
+
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 

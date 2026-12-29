@@ -551,5 +551,185 @@ namespace WGestures.Tests
             Assert.False(live.IsSet("StaleLocalOnlyKey"));
             Assert.Equal("from-backup", live.Get<string>("IncomingKey", null));
         }
+
+        [Fact]
+        public void LoadFailSafeAndZipRoundTrip_AcceptsValidUiBoundaryValues_WithoutRecovery()
+        {
+            var srcDir = Path.Combine(_tempDir, "boundary_src");
+            var liveDir = Path.Combine(_tempDir, "boundary_live");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(liveDir);
+
+            var srcConfig = Path.Combine(srcDir, "config.plist");
+            var srcGestures = Path.Combine(srcDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, srcConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, srcGestures, overwrite: true);
+
+            // Set all 3 UI-valid boundary values: InitialStayTimeout=20ms, InitialValidMove=0, TriggerButton=0
+            var cfg = new PlistConfig(srcConfig);
+            cfg.Set(ConfigKeys.PathTrackerInitialStayTimoutMillis, 20);
+            cfg.Set(ConfigKeys.PathTrackerInitialValidMove, 0);
+            cfg.Set(ConfigKeys.PathTrackerTriggerButton, 0);
+            cfg.Save();
+
+            // Simulate restart reload
+            var loaded = ConfigBackupService.LoadFailSafeConfigs(
+                srcConfig,
+                srcGestures,
+                _defaultConfigPath,
+                _defaultGesturesPath,
+                "1",
+                "3");
+            Assert.False(loaded.HadRecovery);
+            Assert.Equal(20, loaded.Config.Get<int>(ConfigKeys.PathTrackerInitialStayTimoutMillis));
+            Assert.Equal(0, loaded.Config.Get<int>(ConfigKeys.PathTrackerInitialValidMove));
+            Assert.Equal(0, loaded.Config.Get<int>(ConfigKeys.PathTrackerTriggerButton));
+
+            // ZIP export -> restore -> reload round-trip
+            var zipPath = Path.Combine(_tempDir, "boundary.zip");
+            ConfigBackupService.ExportZipBackup(srcConfig, srcGestures, zipPath);
+
+            var liveConfig = Path.Combine(liveDir, "config.plist");
+            var liveGestures = Path.Combine(liveDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, liveConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, liveGestures, overwrite: true);
+
+            var restored = ConfigBackupService.RestoreFromZipBackup(zipPath, liveConfig, liveGestures, "1", "3");
+            Assert.Equal(20, restored.Config.Get<int>(ConfigKeys.PathTrackerInitialStayTimoutMillis));
+            Assert.Equal(0, restored.Config.Get<int>(ConfigKeys.PathTrackerInitialValidMove));
+            Assert.Equal(0, restored.Config.Get<int>(ConfigKeys.PathTrackerTriggerButton));
+
+            var reloadedAfterRestore = ConfigBackupService.LoadFailSafeConfigs(
+                liveConfig,
+                liveGestures,
+                _defaultConfigPath,
+                _defaultGesturesPath,
+                "1",
+                "3");
+            Assert.False(reloadedAfterRestore.HadRecovery);
+            Assert.Equal(20, reloadedAfterRestore.Config.Get<int>(ConfigKeys.PathTrackerInitialStayTimoutMillis));
+            Assert.Equal(0, reloadedAfterRestore.Config.Get<int>(ConfigKeys.PathTrackerInitialValidMove));
+            Assert.Equal(0, reloadedAfterRestore.Config.Get<int>(ConfigKeys.PathTrackerTriggerButton));
+        }
+
+        [Fact]
+        public void RestoreFromZipBackup_WhenFirstTargetDidNotExistAndSecondLocked_CleansUpCreatedFirstFile()
+        {
+            var srcDir = Path.Combine(_tempDir, "first_missing_src");
+            var liveDir = Path.Combine(_tempDir, "first_missing_live");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(liveDir);
+
+            var srcConfig = Path.Combine(srcDir, "config.plist");
+            var srcGestures = Path.Combine(srcDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, srcConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, srcGestures, overwrite: true);
+
+            var zipPath = Path.Combine(_tempDir, "first-missing.zip");
+            ConfigBackupService.ExportZipBackup(srcConfig, srcGestures, zipPath);
+
+            // First target (config.plist) intentionally does NOT exist; second target (gestures.wg2) exists and is locked
+            var liveConfig = Path.Combine(liveDir, "config.plist");
+            var liveGestures = Path.Combine(liveDir, "gestures.wg2");
+            File.Copy(_defaultGesturesPath, liveGestures, overwrite: true);
+            Assert.False(File.Exists(liveConfig));
+
+            using (var lockStream = new FileStream(liveGestures, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var ex = Assert.Throws<ZipRestoreException>(() =>
+                    ConfigBackupService.RestoreFromZipBackup(zipPath, liveConfig, liveGestures, "1", "3"));
+
+                Assert.Equal("replace", ex.Phase);
+                Assert.True(ex.DiskModified);
+                Assert.True(ex.RollbackAttempted);
+                Assert.True(ex.RollbackSucceeded);
+            }
+
+            // Newly created config.plist must be cleaned up on rollback
+            Assert.False(File.Exists(liveConfig));
+
+            // Also verify TryRollbackFiles reports failure when an originally existing file has no backup available
+            string rollbackErr;
+            var ok = ConfigBackupService.TryRollbackFiles(
+                liveGestures,
+                configOriginallyExisted: true,
+                prevConfigBackupPath: Path.Combine(liveDir, "nonexistent.bak"),
+                targetGesturesPath: null,
+                gesturesOriginallyExisted: false,
+                prevGesturesBackupPath: null,
+                out rollbackErr);
+            Assert.False(ok);
+            Assert.False(string.IsNullOrEmpty(rollbackErr));
+        }
+
+        [Fact]
+        public void RestoreAndApplyTransaction_WhenPostImportSaveFails_RollsBackDiskConfigAndInMemoryGestures()
+        {
+            var srcDir = Path.Combine(_tempDir, "apply_src");
+            var liveDir = Path.Combine(_tempDir, "apply_live");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(liveDir);
+
+            // Prepare incoming backup with an "IncomingApp"
+            var srcConfig = Path.Combine(srcDir, "config.plist");
+            var srcGestures = Path.Combine(srcDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, srcConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, srcGestures, overwrite: true);
+            var srcCfg = new PlistConfig(srcConfig);
+            srcCfg.Set("ApplyMarker", "incoming");
+            srcCfg.Save();
+            var srcStore = new JsonGestureIntentStore(srcGestures, "3");
+            srcStore.Add(new OrderableExeApp { Name = "IncomingApp", ExecutablePath = @"c:\incoming\app.exe", Order = 10 });
+            srcStore.Save();
+
+            var zipPath = Path.Combine(_tempDir, "apply-fail.zip");
+            ConfigBackupService.ExportZipBackup(srcConfig, srcGestures, zipPath);
+
+            // Prepare live state with "OriginalApp"
+            var liveConfigPath = Path.Combine(liveDir, "config.plist");
+            var liveGesturesPath = Path.Combine(liveDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, liveConfigPath, overwrite: true);
+            File.Copy(_defaultGesturesPath, liveGesturesPath, overwrite: true);
+            var liveCfg = new PlistConfig(liveConfigPath);
+            liveCfg.Set("ApplyMarker", "original");
+            liveCfg.Save();
+            var liveStore = new JsonGestureIntentStore(liveGesturesPath, "3");
+            liveStore.Add(new OrderableExeApp { Name = "OriginalApp", ExecutablePath = @"c:\original\app.exe", Order = 5 });
+            liveStore.Save();
+
+            // Inject failure AFTER liveStore.Import has mutated in-memory gestures
+            var ex = Assert.Throws<ZipRestoreException>(() =>
+                WGestures.App.Gui.Windows.SettingsFormController.RestoreAndApplyTransaction(
+                    zipPath,
+                    liveConfigPath,
+                    liveGesturesPath,
+                    "1",
+                    "3",
+                    liveCfg,
+                    liveStore,
+                    reApplyConfig: () => { },
+                    saveConfig: () => liveCfg.Save(),
+                    saveIntentStore: () => { throw new IOException("simulated post-import save failure"); },
+                    onIntentStoreChanged: () => { }));
+
+            Assert.Equal("apply", ex.Phase);
+            Assert.True(ex.RollbackAttempted);
+            Assert.True(ex.RollbackSucceeded);
+
+            // Verify in-memory config & gestures rolled back cleanly
+            Assert.Equal("original", liveCfg.Get<string>("ApplyMarker", null));
+            Assert.True(liveStore.TryGetExeApp(@"c:\original\app.exe", out _));
+            Assert.False(liveStore.TryGetExeApp(@"c:\incoming\app.exe", out _));
+
+            // Simulate closing settings (saving liveStore) and reloading from disk: original gestures must remain intact
+            liveCfg.Save();
+            liveStore.Save();
+
+            var reloadedCfg = new PlistConfig(liveConfigPath);
+            var reloadedStore = new JsonGestureIntentStore(liveGesturesPath, "3");
+            Assert.Equal("original", reloadedCfg.Get<string>("ApplyMarker", null));
+            Assert.True(reloadedStore.TryGetExeApp(@"c:\original\app.exe", out _));
+            Assert.False(reloadedStore.TryGetExeApp(@"c:\incoming\app.exe", out _));
+        }
     }
 }

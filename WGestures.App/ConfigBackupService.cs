@@ -131,17 +131,23 @@ namespace WGestures.App
         public JsonGestureIntentStore IntentStore { get; }
         public string PreviousConfigBackupPath { get; }
         public string PreviousGesturesBackupPath { get; }
+        public bool ConfigOriginallyExisted { get; }
+        public bool GesturesOriginallyExisted { get; }
 
         public ZipRestoreResult(
             PlistConfig config,
             JsonGestureIntentStore intentStore,
             string previousConfigBackupPath,
-            string previousGesturesBackupPath)
+            string previousGesturesBackupPath,
+            bool configOriginallyExisted = true,
+            bool gesturesOriginallyExisted = true)
         {
             Config = config;
             IntentStore = intentStore;
             PreviousConfigBackupPath = previousConfigBackupPath;
             PreviousGesturesBackupPath = previousGesturesBackupPath;
+            ConfigOriginallyExisted = configOriginallyExisted;
+            GesturesOriginallyExisted = gesturesOriginallyExisted;
         }
     }
 
@@ -154,6 +160,13 @@ namespace WGestures.App
         public const string GesturesFileName = "gestures.wg2";
         public const string BackupTimestampFormat = "yyyyMMdd-HHmmss";
         public const long MaxExtractedEntryBytes = 10L * 1024 * 1024; // 10 MB per file
+
+        public const int MinTriggerButtonMask = 0;
+        public const int MaxTriggerButtonMask = 255;
+        public const int MinInitialValidMove = 0;
+        public const int MaxInitialValidMove = 500;
+        public const int MinStayTimeoutMillis = 20;
+        public const int MaxStayTimeoutMillis = 10000;
 
         private const int HResultFileExists = unchecked((int)0x80070050);
         private const int HResultAlreadyExists = unchecked((int)0x800700B7);
@@ -475,14 +488,22 @@ namespace WGestures.App
                 var token = Guid.NewGuid().ToString("N");
                 sameVolumeConfigTemp = targetConfigPath + ".restore.tmp." + token;
                 sameVolumeGesturesTemp = targetGesturesPath + ".restore.tmp." + token;
+                var configOriginallyExisted = File.Exists(targetConfigPath);
+                var gesturesOriginallyExisted = File.Exists(targetGesturesPath);
 
                 try
                 {
                     File.Copy(stagedConfigPath, sameVolumeConfigTemp, overwrite: false);
                     File.Copy(stagedGesturesPath, sameVolumeGesturesTemp, overwrite: false);
 
-                    prevConfigBackup = BackupCorruptedFile(targetConfigPath, now);
-                    prevGesturesBackup = BackupCorruptedFile(targetGesturesPath, now);
+                    if (configOriginallyExisted)
+                    {
+                        prevConfigBackup = BackupCorruptedFile(targetConfigPath, now);
+                    }
+                    if (gesturesOriginallyExisted)
+                    {
+                        prevGesturesBackup = BackupCorruptedFile(targetGesturesPath, now);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -510,7 +531,13 @@ namespace WGestures.App
                     var restoredConfig = ValidateAndLoadConfig(targetConfigPath, expectedConfigVersion);
                     var restoredStore = ValidateAndLoadGestures(targetGesturesPath, expectedGesturesVersion);
 
-                    return new ZipRestoreResult(restoredConfig, restoredStore, prevConfigBackup, prevGesturesBackup);
+                    return new ZipRestoreResult(
+                        restoredConfig,
+                        restoredStore,
+                        prevConfigBackup,
+                        prevGesturesBackup,
+                        configOriginallyExisted,
+                        gesturesOriginallyExisted);
                 }
                 catch (Exception ex)
                 {
@@ -522,8 +549,10 @@ namespace WGestures.App
                     {
                         rollbackSucceeded = TryRollbackFiles(
                             configReplaced ? targetConfigPath : null,
+                            configOriginallyExisted,
                             prevConfigBackup,
                             gesturesReplaced ? targetGesturesPath : null,
+                            gesturesOriginallyExisted,
                             prevGesturesBackup,
                             out rollbackError);
                     }
@@ -555,36 +584,24 @@ namespace WGestures.App
 
         internal static bool TryRollbackFiles(
             string targetConfigPath,
+            bool configOriginallyExisted,
             string prevConfigBackupPath,
             string targetGesturesPath,
+            bool gesturesOriginallyExisted,
             string prevGesturesBackupPath,
             out string errorMessage)
         {
             errorMessage = null;
             var errors = new List<string>();
 
-            if (!string.IsNullOrEmpty(targetConfigPath) && !string.IsNullOrEmpty(prevConfigBackupPath) && File.Exists(prevConfigBackupPath))
+            if (!string.IsNullOrEmpty(targetConfigPath))
             {
-                try
-                {
-                    RestoreSingleFileFromBackup(prevConfigBackupPath, targetConfigPath);
-                }
-                catch (Exception ex)
-                {
-                    errors.Add("config.plist: " + ex.Message);
-                }
+                RollbackSingleTarget("config.plist", targetConfigPath, configOriginallyExisted, prevConfigBackupPath, errors);
             }
 
-            if (!string.IsNullOrEmpty(targetGesturesPath) && !string.IsNullOrEmpty(prevGesturesBackupPath) && File.Exists(prevGesturesBackupPath))
+            if (!string.IsNullOrEmpty(targetGesturesPath))
             {
-                try
-                {
-                    RestoreSingleFileFromBackup(prevGesturesBackupPath, targetGesturesPath);
-                }
-                catch (Exception ex)
-                {
-                    errors.Add("gestures.wg2: " + ex.Message);
-                }
+                RollbackSingleTarget("gestures.wg2", targetGesturesPath, gesturesOriginallyExisted, prevGesturesBackupPath, errors);
             }
 
             if (errors.Count > 0)
@@ -594,6 +611,45 @@ namespace WGestures.App
             }
 
             return true;
+        }
+
+        private static void RollbackSingleTarget(
+            string label,
+            string targetPath,
+            bool originallyExisted,
+            string prevBackupPath,
+            List<string> errors)
+        {
+            if (!originallyExisted)
+            {
+                try
+                {
+                    if (File.Exists(targetPath))
+                    {
+                        File.Delete(targetPath);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(label + " (清理新建文件失败): " + ex.Message);
+                }
+                return;
+            }
+
+            if (string.IsNullOrEmpty(prevBackupPath) || !File.Exists(prevBackupPath))
+            {
+                errors.Add(label + ": 缺少必需的原备份文件，无法回滚");
+                return;
+            }
+
+            try
+            {
+                RestoreSingleFileFromBackup(prevBackupPath, targetPath);
+            }
+            catch (Exception ex)
+            {
+                errors.Add(label + ": " + ex.Message);
+            }
         }
 
         private static void RestoreSingleFileFromBackup(string backupPath, string targetPath)
@@ -718,11 +774,11 @@ namespace WGestures.App
                 }
             }
 
-            // Validate integer range keys when present
-            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerTriggerButton, 1, 255);
-            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerInitialValidMove, 1, 500);
-            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerStayTimeoutMillis, 50, 10000);
-            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerInitialStayTimoutMillis, 50, 10000);
+            // Validate integer range keys when present (aligned with UI NumericUpDown & trigger-button bounds)
+            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerTriggerButton, MinTriggerButtonMask, MaxTriggerButtonMask);
+            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerInitialValidMove, MinInitialValidMove, MaxInitialValidMove);
+            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerStayTimeoutMillis, MinStayTimeoutMillis, MaxStayTimeoutMillis);
+            ValidateIntKeyRange(cfg, ConfigKeys.PathTrackerInitialStayTimoutMillis, MinStayTimeoutMillis, MaxStayTimeoutMillis);
 
             foreach (var colorKey in ColorConfigKeys)
             {

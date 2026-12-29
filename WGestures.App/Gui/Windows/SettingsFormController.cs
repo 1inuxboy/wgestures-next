@@ -145,13 +145,14 @@ namespace WGestures.App.Gui.Windows
 
                     _config.Set(ConfigKeys.AutoStart, value);
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
-#if DEBUG                    
-                    throw;
-#endif
+                    MessageBox.Show(
+                        "更新开机自启动状态失败：" + ex.Message,
+                        Application.ProductName,
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
                 }
-
 
                 OnPropertyChanged("AutoStart");
             }
@@ -254,7 +255,7 @@ namespace WGestures.App.Gui.Windows
             get { return _pathTracker.InitialStayTimeoutMillis; }
             set
             {
-                if (value == PathTrackerStayTimeoutMillis) return;
+                if (value == PathTrackerInitalStayTimeoutMillis) return;
 
                 _pathTracker.InitialStayTimeoutMillis = value;
                 _config.Set(ConfigKeys.PathTrackerInitialStayTimoutMillis, value);
@@ -449,14 +450,48 @@ namespace WGestures.App.Gui.Windows
 
         internal ZipRestoreResult RestoreFromZipBackup(string zipFilePath)
         {
-            var dictConfig = _config as WGestures.Common.Config.AbstractDictConfig;
-            var previousConfigSnapshot = dictConfig != null ? dictConfig.CloneEntries() : null;
-            var result = ConfigBackupService.RestoreFromZipBackup(
+            return RestoreAndApplyTransaction(
                 zipFilePath,
                 AppSettings.ConfigFilePath,
                 AppSettings.GesturesFilePath,
                 AppSettings.ConfigFileVersion,
-                AppSettings.GesturesFileVersion);
+                AppSettings.GesturesFileVersion,
+                _config,
+                _intentStore,
+                () => ReApplyConfig(forceSyncAutoStart: true, throwOnAutoStartError: true),
+                () => _config.Save(),
+                () => _intentStore.Save(),
+                () => OnPropertyChanged("IntentStore"));
+        }
+
+        internal static ZipRestoreResult RestoreAndApplyTransaction(
+            string zipFilePath,
+            string targetConfigPath,
+            string targetGesturesPath,
+            string expectedConfigVersion,
+            string expectedGesturesVersion,
+            IConfig liveConfig,
+            JsonGestureIntentStore liveIntentStore,
+            Action reApplyConfig,
+            Action saveConfig,
+            Action saveIntentStore,
+            Action onIntentStoreChanged)
+        {
+            var dictConfig = liveConfig as WGestures.Common.Config.AbstractDictConfig;
+            var previousConfigSnapshot = dictConfig != null ? dictConfig.CloneEntries() : null;
+
+            JsonGestureIntentStore previousIntentSnapshot = null;
+            if (liveIntentStore != null)
+            {
+                previousIntentSnapshot = liveIntentStore.CreateDeepSnapshot();
+            }
+
+            var result = ConfigBackupService.RestoreFromZipBackup(
+                zipFilePath,
+                targetConfigPath,
+                targetGesturesPath,
+                expectedConfigVersion,
+                expectedGesturesVersion);
 
             try
             {
@@ -466,15 +501,15 @@ namespace WGestures.App.Gui.Windows
                 }
                 else
                 {
-                    _config.Import(result.Config);
+                    liveConfig.Import(result.Config);
                 }
 
-                ReApplyConfig(forceSyncAutoStart: true);
-                _config.Save();
+                reApplyConfig?.Invoke();
+                saveConfig?.Invoke();
 
-                _intentStore.Import(result.IntentStore, replace: true);
-                _intentStore.Save();
-                OnPropertyChanged("IntentStore");
+                liveIntentStore.Import(result.IntentStore, replace: true);
+                saveIntentStore?.Invoke();
+                onIntentStoreChanged?.Invoke();
 
                 return result;
             }
@@ -489,19 +524,34 @@ namespace WGestures.App.Gui.Windows
                     {
                         dictConfig.RestoreEntries(previousConfigSnapshot);
                     }
-                    ReApplyConfig(forceSyncAutoStart: true);
+
+                    if (previousIntentSnapshot != null)
+                    {
+                        liveIntentStore.Import(previousIntentSnapshot, replace: true);
+                    }
+                    else if (result.GesturesOriginallyExisted &&
+                             !string.IsNullOrEmpty(result.PreviousGesturesBackupPath) &&
+                             System.IO.File.Exists(result.PreviousGesturesBackupPath))
+                    {
+                        var rebuilt = new JsonGestureIntentStore(result.PreviousGesturesBackupPath, expectedGesturesVersion);
+                        liveIntentStore.Import(rebuilt, replace: true);
+                    }
+
+                    reApplyConfig?.Invoke();
                 }
                 catch (Exception memEx)
                 {
                     rollbackSucceeded = false;
-                    rollbackError = "内存回滚失败: " + memEx.Message;
+                    rollbackError = "内存/运行状态回滚失败: " + memEx.Message;
                 }
 
                 string diskRollbackError;
                 if (!ConfigBackupService.TryRollbackFiles(
-                    AppSettings.ConfigFilePath,
+                    targetConfigPath,
+                    result.ConfigOriginallyExisted,
                     result.PreviousConfigBackupPath,
-                    AppSettings.GesturesFilePath,
+                    targetGesturesPath,
+                    result.GesturesOriginallyExisted,
                     result.PreviousGesturesBackupPath,
                     out diskRollbackError))
                 {
@@ -552,7 +602,7 @@ namespace WGestures.App.Gui.Windows
 
         }
 
-        private void ReApplyConfig(bool forceSyncAutoStart = false)
+        private void ReApplyConfig(bool forceSyncAutoStart = false, bool throwOnAutoStartError = false)
         {
             var targetAutoStart = _config.Get<bool>(ConfigKeys.AutoStart, true);
             if (forceSyncAutoStart)
@@ -562,17 +612,30 @@ namespace WGestures.App.Gui.Windows
                     if (targetAutoStart) AutoStarter.Register(Constants.Identifier, Application.ExecutablePath);
                     else AutoStarter.Unregister(Constants.Identifier);
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
-#if DEBUG
-                    throw;
-#endif
+                    if (throwOnAutoStartError) throw;
+                    MessageBox.Show(
+                        "同步开机自启动状态失败：" + ex.Message,
+                        Application.ProductName,
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
                 }
                 OnPropertyChanged("AutoStart");
             }
             else
             {
                 AutoStart = targetAutoStart;
+            }
+
+            var hotKeyBytes = _config.Get<byte[]>(ConfigKeys.PauseResumeHotKey, null);
+            if (hotKeyBytes != null && hotKeyBytes.Length == 8)
+            {
+                PauseResumeHotkey = GlobalHotKeyManager.HotKey.FromBytes(hotKeyBytes);
+            }
+            else
+            {
+                PauseResumeHotkey = null;
             }
 
             AutoCheckForUpdate = _config.Get<bool>(ConfigKeys.AutoCheckForUpdate, false);
