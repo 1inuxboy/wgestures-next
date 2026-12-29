@@ -241,6 +241,119 @@ namespace WGestures.App.Gui.Windows
             }
         }
 
+        private void btn_openUserDataDir_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                var dir = AppSettings.UserDataDirectory;
+                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + dir + "\"") { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("无法打开数据目录！原因：" + ex.Message, Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void btn_exportZipBackup_Click(object sender, EventArgs e)
+        {
+            using (var saveDialog = new SaveFileDialog())
+            {
+                saveDialog.Title = "导出配置备份";
+                saveDialog.DefaultExt = ".zip";
+                saveDialog.Filter = "WGestures 配置备份 (*.zip)|*.zip";
+                saveDialog.FileName = string.Format("WGestures-backup-{0:yyyyMMdd-HHmmss}.zip", DateTime.Now);
+
+                if (saveDialog.ShowDialog(this) != DialogResult.OK) return;
+
+                ApplyListAppsOrder();
+                Controller.IntentStore.Save();
+                Controller.Config.Save();
+
+                try
+                {
+                    Controller.ExportZipBackup(saveDialog.FileName);
+                    MessageBox.Show(
+                        "配置备份导出成功：\n" + saveDialog.FileName,
+                        "导出配置备份",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(
+                        "导出配置备份失败！原因：" + ex.Message,
+                        "导出配置备份失败",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private void btn_restoreZipBackup_Click(object sender, EventArgs e)
+        {
+            using (var openDialog = new OpenFileDialog())
+            {
+                openDialog.Title = "选择要恢复的配置备份";
+                openDialog.Filter = "WGestures 配置备份 (*.zip)|*.zip";
+                openDialog.CheckFileExists = true;
+
+                if (openDialog.ShowDialog(this) != DialogResult.OK) return;
+
+                var confirm = MessageBox.Show(
+                    "从备份恢复将覆盖当前的配置与手势设置。\n恢复前会自动将当前配置备份到 user-data 目录。\n\n确定继续吗？",
+                    "从备份恢复",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (confirm != DialogResult.Yes) return;
+
+                ApplyListAppsOrder();
+                Controller.IntentStore.Save();
+                Controller.Config.Save();
+
+                try
+                {
+                    ZipRestoreResult restoreResult;
+                    SuspendDrawingControl.SuspendDrawing(this);
+                    try
+                    {
+                        restoreResult = Controller.RestoreFromZipBackup(openDialog.FileName);
+                        if (listApps.Items.Count > 0) LoadApps();
+                        LoadHotCornerCommands();
+                        settingsFormControllerBindingSource.ResetBindings(false);
+                    }
+                    finally
+                    {
+                        SuspendDrawingControl.ResumeDrawing(this);
+                    }
+
+                    var msg = "已成功从备份恢复配置与手势。";
+                    if (!string.IsNullOrEmpty(restoreResult.PreviousConfigBackupPath) ||
+                        !string.IsNullOrEmpty(restoreResult.PreviousGesturesBackupPath))
+                    {
+                        msg += "\n\n恢复前已自动备份原配置：";
+                        if (!string.IsNullOrEmpty(restoreResult.PreviousConfigBackupPath))
+                        {
+                            msg += "\n• " + restoreResult.PreviousConfigBackupPath;
+                        }
+                        if (!string.IsNullOrEmpty(restoreResult.PreviousGesturesBackupPath))
+                        {
+                            msg += "\n• " + restoreResult.PreviousGesturesBackupPath;
+                        }
+                    }
+
+                    MessageBox.Show(msg, "从备份恢复", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(
+                        "从备份恢复失败，原配置未被修改。\n原因：" + ex.Message,
+                        "从备份恢复失败",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
+            }
+        }
+
         #endregion
 
         #region tab "Gestures" event handlers

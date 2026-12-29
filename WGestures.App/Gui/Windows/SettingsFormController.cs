@@ -439,6 +439,31 @@ namespace WGestures.App.Gui.Windows
             MigrateService.ExportTo(filePath);
         }
 
+        internal void ExportZipBackup(string zipFilePath)
+        {
+            ConfigBackupService.ExportZipBackup(zipFilePath);
+        }
+
+        internal ZipRestoreResult RestoreFromZipBackup(string zipFilePath)
+        {
+            var result = ConfigBackupService.RestoreFromZipBackup(
+                zipFilePath,
+                AppSettings.ConfigFilePath,
+                AppSettings.GesturesFilePath,
+                AppSettings.ConfigFileVersion,
+                AppSettings.GesturesFileVersion);
+
+            _config.Import(result.Config);
+            ReApplyConfig();
+            _config.Save();
+
+            _intentStore.Import(result.IntentStore, replace: true);
+            _intentStore.Save();
+            OnPropertyChanged("IntentStore");
+
+            return result;
+        }
+
         internal void RestoreDefaultGestures()
         {
             _intentStore.Import(MigrateService.Import(AppSettings.DefaultGesturesFilePath).GestureIntentStore, replace: true);
@@ -484,8 +509,10 @@ namespace WGestures.App.Gui.Windows
             GestureViewMainPathColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewMainPathColor, GestureViewMainPathColor.ToArgb()));
             GestureViewAlternativePathColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewAlternativePathColor, GestureViewAlternativePathColor.ToArgb()));
             GestureViewMiddleBtnMainColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewMiddleBtnMainColor, GestureViewMiddleBtnMainColor.ToArgb()));
+            GestureVieXBtnMainColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewXBtnPathColor, GestureVieXBtnMainColor.ToArgb()));
 
             GestureParserEnableHotCorners = _config.Get(ConfigKeys.GestureParserEnableHotCorners, _parser.EnableHotCorners);
+            GestureParserEnableRubEdges = _config.Get(ConfigKeys.GestureParserEnableRubEdges, _parser.EnableRubEdge);
             GestureParserEnable8DirGesture = _config.Get(ConfigKeys.GestureParserEnable8DirGesture, _parser.Enable8DirGesture);
 
         }

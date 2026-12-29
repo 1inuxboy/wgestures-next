@@ -225,48 +225,29 @@ namespace WGestures.App
         
         static void LoadFailSafeConfigFile()
         {
-            if (!File.Exists(AppSettings.ConfigFilePath))
-            {
-                File.Copy(string.Format("{0}/defaults/config.plist", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.ConfigFilePath);
-            }
-            if (!File.Exists(AppSettings.GesturesFilePath))
-            {
-                File.Copy(string.Format("{0}/defaults/gestures.wg2", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.GesturesFilePath);
-            }
-            
-            try
-            { //如果文件损坏，则替换。
-                config = new PlistConfig(AppSettings.ConfigFilePath);
-            }
-            catch (Exception)
-            {
-                Debug.WriteLine("Program.Main: config文件损坏！");
-                File.Delete(AppSettings.ConfigFilePath);
-                File.Copy(string.Format("{0}/defaults/config.plist", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.ConfigFilePath);
+            var exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+            var defaultConfigPath = Path.Combine(exeDir, "defaults", "config.plist");
+            var defaultGesturesPath = Path.Combine(exeDir, "defaults", "gestures.wg2");
 
-                config = new PlistConfig(AppSettings.ConfigFilePath);
-            }
-            
-            try
+            var loadResult = ConfigBackupService.LoadFailSafeConfigs(
+                AppSettings.ConfigFilePath,
+                AppSettings.GesturesFilePath,
+                defaultConfigPath,
+                defaultGesturesPath,
+                AppSettings.ConfigFileVersion,
+                AppSettings.GesturesFileVersion);
+
+            config = loadResult.Config;
+            intentStore = loadResult.IntentStore;
+
+            if (loadResult.HadRecovery)
             {
-                intentStore = new JsonGestureIntentStore(AppSettings.GesturesFilePath, AppSettings.GesturesFileVersion);
-
-                if (config.FileVersion != AppSettings.ConfigFileVersion ||
-                intentStore.FileVersion != AppSettings.GesturesFileVersion)
-                {
-                    throw new Exception("配置文件版本不正确");
-                }
+                MessageBox.Show(
+                    ConfigBackupService.FormatRecoveryMessage(loadResult),
+                    Application.ProductName + " - 配置文件已自动备份并重置",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
             }
-            catch (Exception e)
-            {
-                Debug.WriteLine("加载配置文件出错："+e);
-
-                File.Delete(AppSettings.GesturesFilePath);
-                File.Copy(string.Format("{0}/defaults/gestures.wg2", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.GesturesFilePath);
-
-                intentStore = new JsonGestureIntentStore(AppSettings.GesturesFilePath, AppSettings.GesturesFileVersion);
-            }
-
         }
 
 

@@ -99,6 +99,10 @@ namespace WGestures.App.Gui.Windows
             this.check_autoCheckUpdate = new System.Windows.Forms.CheckBox();
             this.lb_pause_shortcut = new System.Windows.Forms.Label();
             this.label14 = new System.Windows.Forms.Label();
+            this.groupBox_backup = new System.Windows.Forms.GroupBox();
+            this.btn_openUserDataDir = new System.Windows.Forms.Button();
+            this.btn_exportZipBackup = new System.Windows.Forms.Button();
+            this.btn_restoreZipBackup = new System.Windows.Forms.Button();
             this.tabPage2 = new System.Windows.Forms.TabPage();
             this.flowLayoutPanel2 = new System.Windows.Forms.FlowLayoutPanel();
             this.panel1 = new System.Windows.Forms.Panel();
@@ -175,6 +179,7 @@ namespace WGestures.App.Gui.Windows
             ((System.ComponentModel.ISupportInitialize)(this.numPathTrackerStayTimeoutMillis)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.numPathTrackerInitialValidMove)).BeginInit();
             this.groupBox1.SuspendLayout();
+            this.groupBox_backup.SuspendLayout();
             this.flowLayoutPanel3.SuspendLayout();
             this.tabPage2.SuspendLayout();
             this.flowLayoutPanel2.SuspendLayout();
@@ -220,6 +225,7 @@ namespace WGestures.App.Gui.Windows
             // tabPage_general
             // 
             this.tabPage_general.BackColor = System.Drawing.Color.White;
+            this.tabPage_general.Controls.Add(this.groupBox_backup);
             this.tabPage_general.Controls.Add(this.groupBox2);
             this.tabPage_general.Controls.Add(this.groupBox1);
             this.tabPage_general.Location = new System.Drawing.Point(4, 32);
@@ -258,7 +264,7 @@ namespace WGestures.App.Gui.Windows
             this.groupBox2.Controls.Add(this.label5);
             this.groupBox2.Controls.Add(this.label1);
             this.groupBox2.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-            this.groupBox2.Location = new System.Drawing.Point(21, 256);
+            this.groupBox2.Location = new System.Drawing.Point(21, 212);
             this.groupBox2.Name = "groupBox2";
             this.groupBox2.Size = new System.Drawing.Size(789, 408);
             this.groupBox2.TabIndex = 4;
@@ -666,12 +672,67 @@ namespace WGestures.App.Gui.Windows
             this.groupBox1.Controls.Add(this.lb_pause_shortcut);
             this.groupBox1.Controls.Add(this.label14);
             this.groupBox1.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-            this.groupBox1.Location = new System.Drawing.Point(21, 30);
+            this.groupBox1.Location = new System.Drawing.Point(21, 18);
             this.groupBox1.Name = "groupBox1";
-            this.groupBox1.Size = new System.Drawing.Size(789, 190);
+            this.groupBox1.Size = new System.Drawing.Size(789, 182);
             this.groupBox1.TabIndex = 3;
             this.groupBox1.TabStop = false;
             this.groupBox1.Text = "通用";
+            // 
+            // groupBox_backup
+            // 
+            this.groupBox_backup.Controls.Add(this.btn_restoreZipBackup);
+            this.groupBox_backup.Controls.Add(this.btn_exportZipBackup);
+            this.groupBox_backup.Controls.Add(this.btn_openUserDataDir);
+            this.groupBox_backup.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
+            this.groupBox_backup.Location = new System.Drawing.Point(21, 632);
+            this.groupBox_backup.Name = "groupBox_backup";
+            this.groupBox_backup.Size = new System.Drawing.Size(789, 76);
+            this.groupBox_backup.TabIndex = 5;
+            this.groupBox_backup.TabStop = false;
+            this.groupBox_backup.Text = "数据与备份";
+            // 
+            // btn_openUserDataDir
+            // 
+            this.btn_openUserDataDir.BackColor = System.Drawing.SystemColors.Control;
+            this.btn_openUserDataDir.FlatStyle = System.Windows.Forms.FlatStyle.System;
+            this.btn_openUserDataDir.ImeMode = System.Windows.Forms.ImeMode.NoControl;
+            this.btn_openUserDataDir.Location = new System.Drawing.Point(36, 28);
+            this.btn_openUserDataDir.Margin = new System.Windows.Forms.Padding(6);
+            this.btn_openUserDataDir.Name = "btn_openUserDataDir";
+            this.btn_openUserDataDir.Size = new System.Drawing.Size(246, 34);
+            this.btn_openUserDataDir.TabIndex = 0;
+            this.btn_openUserDataDir.Text = "打开数据目录 (user-data)";
+            this.btn_openUserDataDir.UseVisualStyleBackColor = false;
+            this.btn_openUserDataDir.Click += new System.EventHandler(this.btn_openUserDataDir_Click);
+            // 
+            // btn_exportZipBackup
+            // 
+            this.btn_exportZipBackup.BackColor = System.Drawing.SystemColors.Control;
+            this.btn_exportZipBackup.FlatStyle = System.Windows.Forms.FlatStyle.System;
+            this.btn_exportZipBackup.ImeMode = System.Windows.Forms.ImeMode.NoControl;
+            this.btn_exportZipBackup.Location = new System.Drawing.Point(302, 28);
+            this.btn_exportZipBackup.Margin = new System.Windows.Forms.Padding(6);
+            this.btn_exportZipBackup.Name = "btn_exportZipBackup";
+            this.btn_exportZipBackup.Size = new System.Drawing.Size(216, 34);
+            this.btn_exportZipBackup.TabIndex = 1;
+            this.btn_exportZipBackup.Text = "导出配置备份 (.zip)";
+            this.btn_exportZipBackup.UseVisualStyleBackColor = false;
+            this.btn_exportZipBackup.Click += new System.EventHandler(this.btn_exportZipBackup_Click);
+            // 
+            // btn_restoreZipBackup
+            // 
+            this.btn_restoreZipBackup.BackColor = System.Drawing.SystemColors.Control;
+            this.btn_restoreZipBackup.FlatStyle = System.Windows.Forms.FlatStyle.System;
+            this.btn_restoreZipBackup.ImeMode = System.Windows.Forms.ImeMode.NoControl;
+            this.btn_restoreZipBackup.Location = new System.Drawing.Point(538, 28);
+            this.btn_restoreZipBackup.Margin = new System.Windows.Forms.Padding(6);
+            this.btn_restoreZipBackup.Name = "btn_restoreZipBackup";
+            this.btn_restoreZipBackup.Size = new System.Drawing.Size(216, 34);
+            this.btn_restoreZipBackup.TabIndex = 2;
+            this.btn_restoreZipBackup.Text = "从备份恢复 (.zip)";
+            this.btn_restoreZipBackup.UseVisualStyleBackColor = false;
+            this.btn_restoreZipBackup.Click += new System.EventHandler(this.btn_restoreZipBackup_Click);
             // 
             // shortcutRec_pause
             // 
@@ -1714,6 +1775,8 @@ namespace WGestures.App.Gui.Windows
             ((System.ComponentModel.ISupportInitialize)(this.numPathTrackerInitialValidMove)).EndInit();
             this.groupBox1.ResumeLayout(false);
             this.groupBox1.PerformLayout();
+            this.groupBox_backup.ResumeLayout(false);
+            this.groupBox_backup.PerformLayout();
             this.flowLayoutPanel3.ResumeLayout(false);
             this.flowLayoutPanel3.PerformLayout();
             this.tabPage2.ResumeLayout(false);
@@ -1765,6 +1828,10 @@ namespace WGestures.App.Gui.Windows
         private Button btn_checkUpdateNow;
         private GroupBox groupBox2;
         private GroupBox groupBox1;
+        private GroupBox groupBox_backup;
+        private Button btn_openUserDataDir;
+        private Button btn_exportZipBackup;
+        private Button btn_restoreZipBackup;
         private CheckBox checkGestureViewShowPath;
         private Label label1;
         private CheckBox checkGestureViewShowCommandName;
