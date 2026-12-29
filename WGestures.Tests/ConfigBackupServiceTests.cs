@@ -888,5 +888,156 @@ namespace WGestures.Tests
             var backupCfg = new PlistConfig(result.PreviousConfigBackupPath);
             Assert.Equal("in-memory-only", backupCfg.Get<string>("UnsavedConfigMarker", null));
         }
+
+        [Fact]
+        public void RestoreAndApplyTransaction_WhenSecondInMemorySnapshotFails_AbortsWithoutModifyingDiskOrMemory()
+        {
+            var srcDir = Path.Combine(_tempDir, "snap2_src");
+            var liveDir = Path.Combine(_tempDir, "snap2_live");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(liveDir);
+
+            var srcConfig = Path.Combine(srcDir, "config.plist");
+            var srcGestures = Path.Combine(srcDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, srcConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, srcGestures, overwrite: true);
+            var srcCfg = new PlistConfig(srcConfig);
+            srcCfg.Set("RestoreSourceMarker", "from-zip");
+            srcCfg.Save();
+
+            var zipPath = Path.Combine(_tempDir, "snap2-fail.zip");
+            ConfigBackupService.ExportZipBackup(srcConfig, srcGestures, zipPath);
+
+            var liveConfigPath = Path.Combine(liveDir, "config.plist");
+            var liveGesturesPath = Path.Combine(liveDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, liveConfigPath, overwrite: true);
+            File.Copy(_defaultGesturesPath, liveGesturesPath, overwrite: true);
+            var diskConfigBefore = File.ReadAllText(liveConfigPath, Encoding.UTF8);
+            var diskGesturesBefore = File.ReadAllText(liveGesturesPath, Encoding.UTF8);
+
+            var liveCfg = new PlistConfig(liveConfigPath);
+            var liveStore = new JsonGestureIntentStore(liveGesturesPath, "3");
+            Assert.True(liveStore.TryGetExeApp(@"c:\windows\system32\cmd.exe", out var cmdApp));
+
+            // Unsaved in-memory edits
+            cmdApp.Name = "UnsavedEdit";
+            liveCfg.Set("UnsavedConfigMarker", "must-survive");
+
+            var writeCount = 0;
+            var ex = Assert.Throws<ZipRestoreException>(() =>
+                WGestures.App.Gui.Windows.SettingsFormController.RestoreAndApplyTransaction(
+                    zipPath,
+                    liveConfigPath,
+                    liveGesturesPath,
+                    "1",
+                    "3",
+                    liveCfg,
+                    liveStore,
+                    reApplyConfig: () => { },
+                    saveConfig: () => liveCfg.Save(),
+                    saveIntentStore: () => liveStore.Save(),
+                    onIntentStoreChanged: () => { },
+                    inMemoryBackupWriter: (path, cfg, store, ts) =>
+                    {
+                        writeCount++;
+                        if (writeCount == 2)
+                        {
+                            throw new IOException("simulated lock on second in-memory snapshot");
+                        }
+                        return ConfigBackupService.CreateInMemoryBackupFile(path, cfg, store, ts);
+                    }));
+
+            Assert.Equal("backup", ex.Phase);
+            Assert.False(ex.DiskModified);
+
+            // Active disk files and in-memory edits must both be completely intact, and first partial backup cleaned up
+            Assert.Equal(diskConfigBefore, File.ReadAllText(liveConfigPath, Encoding.UTF8));
+            Assert.Equal(diskGesturesBefore, File.ReadAllText(liveGesturesPath, Encoding.UTF8));
+            Assert.Empty(Directory.GetFiles(liveDir, "*.bak.*"));
+            Assert.Equal("UnsavedEdit", cmdApp.Name);
+            Assert.Equal("must-survive", liveCfg.Get<string>("UnsavedConfigMarker", null));
+            Assert.False(liveCfg.IsSet("RestoreSourceMarker"));
+        }
+
+        [Fact]
+        public void RestoreAndApplyTransaction_WhenOriginalDiskFilesMissing_WritesInMemoryBackupsAndHandlesRestoreAndRollback()
+        {
+            var srcDir = Path.Combine(_tempDir, "missing_disk_src");
+            var liveDirOk = Path.Combine(_tempDir, "missing_disk_live_ok");
+            var liveDirFail = Path.Combine(_tempDir, "missing_disk_live_fail");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(liveDirOk);
+            Directory.CreateDirectory(liveDirFail);
+
+            var srcConfig = Path.Combine(srcDir, "config.plist");
+            var srcGestures = Path.Combine(srcDir, "gestures.wg2");
+            File.Copy(_defaultConfigPath, srcConfig, overwrite: true);
+            File.Copy(_defaultGesturesPath, srcGestures, overwrite: true);
+            var zipPath = Path.Combine(_tempDir, "missing-disk.zip");
+            ConfigBackupService.ExportZipBackup(srcConfig, srcGestures, zipPath);
+
+            // Subcase A: Original disk files do not exist; restore succeeds and user backups preserve in-memory state
+            var liveConfigOk = Path.Combine(liveDirOk, "config.plist");
+            var liveGesturesOk = Path.Combine(liveDirOk, "gestures.wg2");
+            var liveCfgOk = new PlistConfig { PlistPath = liveConfigOk, FileVersion = "1" };
+            liveCfgOk.Set(ConfigKeys.AutoStart, true);
+            liveCfgOk.Set("MissingDiskMarker", "mem-only");
+            var liveStoreOk = new JsonGestureIntentStore(liveGesturesOk, "3");
+            liveStoreOk.Add(new OrderableExeApp { Name = "UnsavedWhenMissing", ExecutablePath = @"c:\missing\app.exe", Order = 1 });
+            Assert.False(File.Exists(liveConfigOk));
+            Assert.False(File.Exists(liveGesturesOk));
+
+            var okResult = WGestures.App.Gui.Windows.SettingsFormController.RestoreAndApplyTransaction(
+                zipPath,
+                liveConfigOk,
+                liveGesturesOk,
+                "1",
+                "3",
+                liveCfgOk,
+                liveStoreOk,
+                reApplyConfig: () => { },
+                saveConfig: () => liveCfgOk.Save(),
+                saveIntentStore: () => liveStoreOk.Save(),
+                onIntentStoreChanged: () => { });
+
+            Assert.True(File.Exists(liveConfigOk));
+            Assert.True(File.Exists(liveGesturesOk));
+            Assert.True(File.Exists(okResult.PreviousConfigBackupPath));
+            Assert.True(File.Exists(okResult.PreviousGesturesBackupPath));
+            var backedUpStore = new JsonGestureIntentStore(okResult.PreviousGesturesBackupPath, "3");
+            Assert.True(backedUpStore.TryGetExeApp(@"c:\missing\app.exe", out var backedUpMissingApp));
+            Assert.Equal("UnsavedWhenMissing", backedUpMissingApp.Name);
+
+            // Subcase B: Original disk files do not exist; apply fails -> newly created disk files deleted & memory restored
+            var liveConfigFail = Path.Combine(liveDirFail, "config.plist");
+            var liveGesturesFail = Path.Combine(liveDirFail, "gestures.wg2");
+            var liveCfgFail = new PlistConfig { PlistPath = liveConfigFail, FileVersion = "1" };
+            liveCfgFail.Set(ConfigKeys.AutoStart, true);
+            liveCfgFail.Set("MissingDiskMarker", "mem-only-fail");
+            var liveStoreFail = new JsonGestureIntentStore(liveGesturesFail, "3");
+            liveStoreFail.Add(new OrderableExeApp { Name = "UnsavedWhenMissing", ExecutablePath = @"c:\missing\app.exe", Order = 1 });
+
+            var failEx = Assert.Throws<ZipRestoreException>(() =>
+                WGestures.App.Gui.Windows.SettingsFormController.RestoreAndApplyTransaction(
+                    zipPath,
+                    liveConfigFail,
+                    liveGesturesFail,
+                    "1",
+                    "3",
+                    liveCfgFail,
+                    liveStoreFail,
+                    reApplyConfig: () => { },
+                    saveConfig: () => liveCfgFail.Save(),
+                    saveIntentStore: () => { throw new IOException("simulated save failure"); },
+                    onIntentStoreChanged: () => { }));
+
+            Assert.Equal("apply", failEx.Phase);
+            Assert.True(failEx.RollbackAttempted);
+            Assert.True(failEx.RollbackSucceeded);
+            Assert.False(File.Exists(liveConfigFail));
+            Assert.False(File.Exists(liveGesturesFail));
+            Assert.True(liveStoreFail.TryGetExeApp(@"c:\missing\app.exe", out var rolledBackApp));
+            Assert.Equal("UnsavedWhenMissing", rolledBackApp.Name);
+        }
     }
 }

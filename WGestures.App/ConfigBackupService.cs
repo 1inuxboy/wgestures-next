@@ -436,7 +436,8 @@ namespace WGestures.App
             string expectedConfigVersion,
             string expectedGesturesVersion,
             DateTime? timestamp = null,
-            long maxEntryBytes = MaxExtractedEntryBytes)
+            long maxEntryBytes = MaxExtractedEntryBytes,
+            bool useTempRollbackBackups = false)
         {
             if (string.IsNullOrWhiteSpace(zipFilePath) || !File.Exists(zipFilePath))
             {
@@ -498,11 +499,15 @@ namespace WGestures.App
 
                     if (configOriginallyExisted)
                     {
-                        prevConfigBackup = BackupCorruptedFile(targetConfigPath, now);
+                        prevConfigBackup = useTempRollbackBackups
+                            ? CopyToTempRollbackFile(targetConfigPath, token)
+                            : BackupCorruptedFile(targetConfigPath, now);
                     }
                     if (gesturesOriginallyExisted)
                     {
-                        prevGesturesBackup = BackupCorruptedFile(targetGesturesPath, now);
+                        prevGesturesBackup = useTempRollbackBackups
+                            ? CopyToTempRollbackFile(targetGesturesPath, token)
+                            : BackupCorruptedFile(targetGesturesPath, now);
                     }
                 }
                 catch (Exception ex)
@@ -555,6 +560,12 @@ namespace WGestures.App
                             gesturesOriginallyExisted,
                             prevGesturesBackup,
                             out rollbackError);
+
+                        if (useTempRollbackBackups && rollbackSucceeded)
+                        {
+                            TryDeleteFile(prevConfigBackup);
+                            TryDeleteFile(prevGesturesBackup);
+                        }
                     }
 
                     var detail = ex.Message;
@@ -582,15 +593,37 @@ namespace WGestures.App
             }
         }
 
-        internal static void WriteInMemorySnapshotToBackup(
-            string backupPath,
-            Dictionary<string, object> configEntries,
-            JsonGestureIntentStore intentSnapshot)
+        private static string CopyToTempRollbackFile(string filePath, string token)
         {
-            if (string.IsNullOrWhiteSpace(backupPath)) return;
+            var rollbackCopy = filePath + ".rollback.bak." + token;
+            File.Copy(filePath, rollbackCopy, overwrite: false);
+            return rollbackCopy;
+        }
 
-            EnsureParentDirectory(backupPath);
-            var tempPath = backupPath + ".mem.tmp." + Guid.NewGuid().ToString("N");
+        internal static string CreateInMemoryBackupFile(
+            string targetFilePath,
+            Dictionary<string, object> configEntries,
+            JsonGestureIntentStore intentSnapshot,
+            DateTime? timestamp = null)
+        {
+            if (string.IsNullOrWhiteSpace(targetFilePath))
+            {
+                throw new ArgumentException("目标文件路径不能为空。", nameof(targetFilePath));
+            }
+
+            if (configEntries == null && intentSnapshot == null)
+            {
+                return null;
+            }
+
+            EnsureParentDirectory(targetFilePath);
+
+            var directory = Path.GetDirectoryName(targetFilePath);
+            var fileName = Path.GetFileName(targetFilePath);
+            var stamp = (timestamp ?? DateTime.Now).ToString(BackupTimestampFormat, CultureInfo.InvariantCulture);
+            var baseBackupPath = Path.Combine(directory ?? string.Empty, fileName + ".bak." + stamp);
+
+            var tempPath = targetFilePath + ".mem.tmp." + Guid.NewGuid().ToString("N");
             try
             {
                 if (configEntries != null)
@@ -599,22 +632,38 @@ namespace WGestures.App
                     tempCfg.RestoreEntries(configEntries);
                     tempCfg.Save();
                 }
-                else if (intentSnapshot != null)
+                else
                 {
                     intentSnapshot.SaveTo(tempPath);
                 }
-                else
+
+                for (var suffix = 0; suffix < 10000; suffix++)
                 {
-                    return;
+                    var candidate = suffix == 0
+                        ? baseBackupPath
+                        : baseBackupPath + "." + suffix.ToString(CultureInfo.InvariantCulture);
+                    try
+                    {
+                        File.Copy(tempPath, candidate, overwrite: false);
+                        return candidate;
+                    }
+                    catch (IOException ex) when (IsFileAlreadyExistsException(ex, candidate))
+                    {
+                        // Retry with next numeric suffix on name collision only.
+                    }
                 }
 
-                AtomicReplaceOrMove(tempPath, backupPath);
+                throw new IOException("无法为内存快照生成唯一的备份文件名：" + targetFilePath);
             }
-            catch
+            finally
             {
                 TryDeleteFile(tempPath);
-                throw;
             }
+        }
+
+        internal static void SafeDeleteFile(string path)
+        {
+            TryDeleteFile(path);
         }
 
         internal static bool TryRollbackFiles(

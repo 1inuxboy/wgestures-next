@@ -528,8 +528,29 @@ namespace WGestures.App.Gui.Windows
             Action reApplyConfig,
             Action saveConfig,
             Action saveIntentStore,
-            Action onIntentStoreChanged)
+            Action onIntentStoreChanged,
+            DateTime? timestamp = null,
+            Func<string, Dictionary<string, object>, JsonGestureIntentStore, DateTime, string> inMemoryBackupWriter = null)
         {
+            // 1. Validate ZIP before writing any backup or touching active files
+            try
+            {
+                ConfigBackupService.ValidateZipBackup(zipFilePath, expectedConfigVersion, expectedGesturesVersion);
+            }
+            catch (Exception ex)
+            {
+                throw new ZipRestoreException(
+                    "validation",
+                    ex.Message,
+                    diskModified: false,
+                    rollbackAttempted: false,
+                    rollbackSucceeded: true,
+                    previousConfigBackupPath: null,
+                    previousGesturesBackupPath: null,
+                    innerException: ex);
+            }
+
+            var now = timestamp ?? DateTime.Now;
             var dictConfig = liveConfig as WGestures.Common.Config.AbstractDictConfig;
             var previousConfigSnapshot = dictConfig != null ? dictConfig.CloneEntries() : null;
 
@@ -539,57 +560,97 @@ namespace WGestures.App.Gui.Windows
                 previousIntentSnapshot = liveIntentStore.CreateDeepSnapshot();
             }
 
-            var result = ConfigBackupService.RestoreFromZipBackup(
-                zipFilePath,
-                targetConfigPath,
-                targetGesturesPath,
-                expectedConfigVersion,
-                expectedGesturesVersion);
+            // 2. Write BOTH user-facing in-memory backup snapshots BEFORE touching active disk files.
+            //    If either snapshot write fails, abort immediately without modifying active files or swallowing the error.
+            var writer = inMemoryBackupWriter ?? ((path, cfg, store, ts) =>
+                ConfigBackupService.CreateInMemoryBackupFile(path, cfg, store, ts));
 
+            string userConfigBackupPath = null;
+            string userGesturesBackupPath = null;
+            try
+            {
+                if (previousConfigSnapshot != null)
+                {
+                    userConfigBackupPath = writer(targetConfigPath, previousConfigSnapshot, null, now);
+                }
+
+                if (previousIntentSnapshot != null)
+                {
+                    userGesturesBackupPath = writer(targetGesturesPath, null, previousIntentSnapshot, now);
+                }
+            }
+            catch (Exception ex)
+            {
+                ConfigBackupService.SafeDeleteFile(userConfigBackupPath);
+                ConfigBackupService.SafeDeleteFile(userGesturesBackupPath);
+                throw new ZipRestoreException(
+                    "backup",
+                    "备份当前内存配置失败：" + ex.Message,
+                    diskModified: false,
+                    rollbackAttempted: false,
+                    rollbackSucceeded: true,
+                    previousConfigBackupPath: null,
+                    previousGesturesBackupPath: null,
+                    innerException: ex);
+            }
+
+            // 3. Replace active disk files using separate internal on-disk rollback copies so they never collide with user backups.
+            ZipRestoreResult diskResult;
+            try
+            {
+                diskResult = ConfigBackupService.RestoreFromZipBackup(
+                    zipFilePath,
+                    targetConfigPath,
+                    targetGesturesPath,
+                    expectedConfigVersion,
+                    expectedGesturesVersion,
+                    now,
+                    useTempRollbackBackups: true);
+            }
+            catch (ZipRestoreException zex)
+            {
+                throw new ZipRestoreException(
+                    zex.Phase,
+                    zex.Message,
+                    zex.DiskModified,
+                    zex.RollbackAttempted,
+                    zex.RollbackSucceeded,
+                    previousConfigBackupPath: userConfigBackupPath ?? zex.PreviousConfigBackupPath,
+                    previousGesturesBackupPath: userGesturesBackupPath ?? zex.PreviousGesturesBackupPath,
+                    innerException: zex.InnerException ?? zex);
+            }
+
+            // 4. Apply restored config & gestures to runtime/memory; roll back both disk (from untouched internal rollback copies)
+            //    and memory (from deep snapshots) if any step fails.
             try
             {
                 if (dictConfig != null)
                 {
-                    dictConfig.ReplaceWith(result.Config);
+                    dictConfig.ReplaceWith(diskResult.Config);
                 }
                 else
                 {
-                    liveConfig.Import(result.Config);
+                    liveConfig.Import(diskResult.Config);
                 }
 
                 reApplyConfig?.Invoke();
                 saveConfig?.Invoke();
 
-                liveIntentStore.Import(result.IntentStore, replace: true);
+                liveIntentStore.Import(diskResult.IntentStore, replace: true);
                 saveIntentStore?.Invoke();
                 onIntentStoreChanged?.Invoke();
 
-                // Now that restore succeeded, preserve the user's pre-restore in-memory state (including any unsaved edits)
-                // inside the user-facing backup files so unsaved edits are never lost.
-                try
-                {
-                    if (previousConfigSnapshot != null && !string.IsNullOrEmpty(result.PreviousConfigBackupPath))
-                    {
-                        ConfigBackupService.WriteInMemorySnapshotToBackup(
-                            result.PreviousConfigBackupPath,
-                            previousConfigSnapshot,
-                            null);
-                    }
+                // Clean up internal on-disk rollback copies now that the transaction committed.
+                ConfigBackupService.SafeDeleteFile(diskResult.PreviousConfigBackupPath);
+                ConfigBackupService.SafeDeleteFile(diskResult.PreviousGesturesBackupPath);
 
-                    if (previousIntentSnapshot != null && !string.IsNullOrEmpty(result.PreviousGesturesBackupPath))
-                    {
-                        ConfigBackupService.WriteInMemorySnapshotToBackup(
-                            result.PreviousGesturesBackupPath,
-                            null,
-                            previousIntentSnapshot);
-                    }
-                }
-                catch (Exception backupEx)
-                {
-                    Debug.WriteLine("Updating backup with unsaved in-memory snapshot failed: " + backupEx);
-                }
-
-                return result;
+                return new ZipRestoreResult(
+                    diskResult.Config,
+                    diskResult.IntentStore,
+                    userConfigBackupPath,
+                    userGesturesBackupPath,
+                    diskResult.ConfigOriginallyExisted,
+                    diskResult.GesturesOriginallyExisted);
             }
             catch (Exception ex)
             {
@@ -607,11 +668,11 @@ namespace WGestures.App.Gui.Windows
                     {
                         liveIntentStore.Import(previousIntentSnapshot, replace: true);
                     }
-                    else if (result.GesturesOriginallyExisted &&
-                             !string.IsNullOrEmpty(result.PreviousGesturesBackupPath) &&
-                             System.IO.File.Exists(result.PreviousGesturesBackupPath))
+                    else if (diskResult.GesturesOriginallyExisted &&
+                             !string.IsNullOrEmpty(diskResult.PreviousGesturesBackupPath) &&
+                             System.IO.File.Exists(diskResult.PreviousGesturesBackupPath))
                     {
-                        var rebuilt = new JsonGestureIntentStore(result.PreviousGesturesBackupPath, expectedGesturesVersion);
+                        var rebuilt = new JsonGestureIntentStore(diskResult.PreviousGesturesBackupPath, expectedGesturesVersion);
                         liveIntentStore.Import(rebuilt, replace: true);
                     }
 
@@ -626,17 +687,23 @@ namespace WGestures.App.Gui.Windows
                 string diskRollbackError;
                 if (!ConfigBackupService.TryRollbackFiles(
                     targetConfigPath,
-                    result.ConfigOriginallyExisted,
-                    result.PreviousConfigBackupPath,
+                    diskResult.ConfigOriginallyExisted,
+                    diskResult.PreviousConfigBackupPath,
                     targetGesturesPath,
-                    result.GesturesOriginallyExisted,
-                    result.PreviousGesturesBackupPath,
+                    diskResult.GesturesOriginallyExisted,
+                    diskResult.PreviousGesturesBackupPath,
                     out diskRollbackError))
                 {
                     rollbackSucceeded = false;
                     rollbackError = string.IsNullOrEmpty(rollbackError)
                         ? diskRollbackError
                         : rollbackError + "; " + diskRollbackError;
+                }
+
+                if (rollbackSucceeded)
+                {
+                    ConfigBackupService.SafeDeleteFile(diskResult.PreviousConfigBackupPath);
+                    ConfigBackupService.SafeDeleteFile(diskResult.PreviousGesturesBackupPath);
                 }
 
                 var detail = ex.Message;
@@ -651,8 +718,8 @@ namespace WGestures.App.Gui.Windows
                     diskModified: true,
                     rollbackAttempted: true,
                     rollbackSucceeded: rollbackSucceeded,
-                    previousConfigBackupPath: result.PreviousConfigBackupPath,
-                    previousGesturesBackupPath: result.PreviousGesturesBackupPath,
+                    previousConfigBackupPath: userConfigBackupPath,
+                    previousGesturesBackupPath: userGesturesBackupPath,
                     innerException: ex);
             }
         }
