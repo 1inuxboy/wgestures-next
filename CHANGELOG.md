@@ -4,7 +4,7 @@ All notable changes to **WGestures Next** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.9.0] - TBD (First Release of WGestures Next)
+## [1.9.0] - 2026-12-31
 
 > Forked from [`qinxs/WGestures`](https://github.com/qinxs/WGestures) (`v1.8.4.0` / commit `ca610ee`, originally created by [YingDev](https://github.com/yingDev/WGestures)) under **GNU GPL v2.0**.
 
